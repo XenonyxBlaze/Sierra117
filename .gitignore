@@ -1,0 +1,38 @@
+# Build & intermediate artifacts
+build/
+build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.o
+*.obj
+*.a
+*.dylib
+*.ll
+*.bc
+*.s
+*.metallib
+*.air
+
+# Local / private workspace directories
+local/
+private/
+
+# Cleanroom boundary: never commit retail game assets, binaries, or SDKs
+*.iso
+*.xex
+*.pe
+*.map
+*.pack
+*.bik
+*.xma
+*.wav
+*.bin
+
+# OS & editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

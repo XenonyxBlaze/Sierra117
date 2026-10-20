@@ -1,0 +1,81 @@
+# Machine Baseline
+
+All hardware, OS, GPU, and toolchain measurements below were directly probed on the target machine before designing the architecture.
+
+## 1. Host System & CPU
+
+| Property | Measured Value |
+| --- | --- |
+| **OS** | macOS `26.7.3` (Build `25G342`) |
+| **Kernel** | Darwin `25.6.0` (`xnu-12377.161.15.701.48~2/RELEASE_X86_64`) |
+| **Architecture** | `x86_64` |
+| **CPU** | Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz |
+| **Logical CPUs** | `16` (8 cores / 16 threads) |
+| **RAM** | `32 GiB` (`34,359,738,368` bytes) |
+| **CPU ISA Features** | `SSE`, `SSE2`, `SSE3`, `SSSE3`, `SSE4.1`, `SSE4.2`, `AVX1.0`, `AVX2`, `FMA`, `F16C`, `AES`, `POPCNT`, `MOVBE`, `BMI1`, `BMI2`, `ADX`, `RDRAND`, `RDSEED` |
+
+**Implication:** The CPU matches all x86_64 ISA expectations of both `halo-3-reloaded` (SSE2 scalar float math, AVX2/SSE SIMD) and `halo-3-recomp` (AVX2 content hashing). No Rosetta translation overhead exists for `x86_64` binaries.
+
+## 2. GPUs & Metal 3 Capabilities
+
+### Discrete GPU (Primary Target): AMD Radeon Pro 5300M
+| Capability | Measured Value |
+| --- | --- |
+| **VRAM** | `4 GB` (`PCIe x16`, Vendor `0x1002`, Device `0x7340`) |
+| **Metal Support** | `Metal 3` (`mac2: true`, `metal3: true`) |
+| **Unified Memory** | `false` (`hasUnifiedMemory: false`) |
+| **Argument Buffers Support** | `Tier 2` (`MTLArgumentBuffersTier.tier2`, `rawValue = 1`; note `.tier1 == 0`) |
+| **Max Buffer Length** | `3,208,642,560` bytes (`3060 MiB`) |
+| **Recommended Max Working Set** | `4,278,190,080` bytes (`4080 MiB`) |
+| **Max Threads Per Threadgroup** | `(1024, 1024, 1024)` |
+| **Read-Write Texture Support** | `Tier 2` (`readWriteTexTier: 2`) |
+| **BC Texture Compression** | `true` (`supportsBCTextureCompression: true`) |
+| **32-Bit Float Filtering / MSAA / Query LOD** | `true` / `true` / `true` |
+| **Barycentric Coordinates** | `true` |
+| **Pull-Model Interpolation** | `true` |
+
+### Integrated GPU (Fallback / Power-Saving): Intel UHD Graphics 630
+| Capability | Measured Value |
+| --- | --- |
+| **VRAM (Dynamic Max)** | `1536 MB` (Vendor `0x8086`, Device `0x3e9b`) |
+| **Metal Support** | `Metal 3` (`mac2: true`, `metal3: true`) |
+| **Unified Memory** | `true` (`hasUnifiedMemory: true`) |
+| **Argument Buffers Support** | `Tier 2` (`MTLArgumentBuffersTier.tier2`, `rawValue = 1`) |
+| **Max Buffer Length** | `2,147,483,648` bytes (`2048 MiB`) |
+| **Recommended Max Working Set** | `1,610,612,736` bytes (`1536 MiB`) |
+| **Max Threads Per Threadgroup** | `(1024, 1024, 1024)` |
+| **Read-Write Texture Support** | `Tier 1` (`readWriteTexTier: 1`) |
+| **BC Texture Compression** | `true` (`supportsBCTextureCompression: true`) |
+| **32-Bit Float Filtering / MSAA / Query LOD** | `true` / `true` / `true` |
+| **Barycentric Coordinates** | `false` |
+| **Pull-Model Interpolation** | `true` |
+
+**Critical Architectural Consequence:**
+Both GPUs report **`MTLArgumentBuffersTier.tier2` (`rawValue = 1`)** (`spikes/02_metal_caps_probe.swift`). That means **both** D3D12-style non-BDA explicit bindings (`caps.buffer_device_address = 0`) **and** Tier 2 bindless argument buffers / `MTLBuffer.gpuAddress` (`caps.buffer_device_address = 1`, `xenos_abi6`, and MoltenVK `VK_KHR_buffer_device_address`) are viable on this machine. Starting with `caps.buffer_device_address = 0` keeps initial bring-up simple and deterministic, while Tier 2 argument buffers unlock higher draw efficiency later. Furthermore, the 4080 MiB working-set budget on the Radeon Pro 5300M requires careful staging/ring sizing and resident texture LRU eviction at >1080p render scales.
+
+## 3. Installed vs. Missing Toolchain
+
+### Currently Installed
+- **Xcode:** `26.5` (Build `17F42`)
+- **Compiler:** Apple Clang `21.0.0` (`clang-2100.1.1.101`, target `x86_64-apple-darwin25.6.0`)
+- **CMake:** `3.31.12` (`/opt/local/bin/cmake` via MacPorts)
+- **Ninja:** `/Users/ibm/.gemini/antigravity/bin/ninja`
+- **Rust / Cargo:** `/Users/ibm/.gemini/antigravity/bin/cargo`, `rustc`
+- **Python 3:** `/Users/ibm/.local/bin/python3`
+- **Git:** `/opt/local/bin/git`
+- **Pkg-config:** `/opt/local/bin/pkg-config`
+- **Docker:** `/Users/ibm/.docker/bin/docker`
+- **MacPorts Cycle 2 Toolchain (Installed):**
+  - **Odin:** `0.2026.10_0` (`/opt/local/bin/odin`)
+  - **SDL3:** `3.4.18_0` (`/opt/local/include/SDL3`, `/opt/local/lib/libSDL3.dylib`)
+  - **SPIRV-Cross:** `0.68.0_0` (`/opt/local/bin/spirv-cross`, `/opt/local/include/spirv_cross`)
+  - **shaderc / glslangValidator:** `2026.2_0` (`/opt/local/bin/glslangValidator`)
+  - **MoltenVK:** `1.4.2_0` (`/opt/local/lib/libMoltenVK.dylib`)
+  - **LLVM 22:** `22.1.8_1` (`/opt/local/libexec/llvm-22/bin/{llc,llvm-ar,llvm-lto2,llvm-nm,llvm-objcopy,llvm-objdump,opt}`)
+  - **FreeType:** `2.15.0_0`
+- **Local Retail Disc Assets (git-ignored under `local/`):**
+  - Extracted Halo 3 XGD2 disc in `local/disc/` (`default.xex` SHA-1 `927a8c49062a55179d84116e33f8a5a0b3db13c1`, 25 `.map` files)
+  - Expanded retail PE image `local/reference/default.pe` (`19,496,960` bytes, generated by `build/tools/xex2pe`)
+
+### Optional Remaining Tools
+- **Offline `metal` CLI (`MetalToolchain`):** `xcrun metal` reports missing component (`xcodebuild -downloadComponent MetalToolchain`). Not required at runtime because `MTLDevice.newLibraryWithSource:` compiles MSL 3.0 natively on the AMD Radeon Pro 5300M, though installing `MetalToolchain` enables offline `.air`/`.metallib` compilation.
