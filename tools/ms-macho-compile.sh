@@ -128,9 +128,52 @@ import sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     ir = f.read()
 
-# Strip COMDAT group declarations and per-symbol/global COMDAT clauses.
+def strip_define_comdat(line: str) -> str:
+    if not line.startswith("define "):
+        return line
+    at_idx = line.find("@")
+    if at_idx == -1:
+        return line
+    # Skip past @"..." if quoted symbol name, then find parameter list '('.
+    i = at_idx + 1
+    if i < len(line) and line[i] == '"':
+        i += 1
+        while i < len(line) and line[i] != '"':
+            if line[i] == "\\":
+                i += 1
+            i += 1
+        i += 1
+    paren_start = line.find("(", i)
+    if paren_start == -1:
+        return line
+    depth = 0
+    in_quote = False
+    j = paren_start
+    while j < len(line):
+        ch = line[j]
+        if in_quote:
+            if ch == "\\":
+                j += 1
+            elif ch == '"':
+                in_quote = False
+        else:
+            if ch == '"':
+                in_quote = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    head = line[: j + 1]
+                    tail = re.sub(r" comdat(?:\([^)]*\))?(?=[ \t\r\n{])", "", line[j + 1 :])
+                    return head + tail
+        j += 1
+    return line
+
+# Strip COMDAT group declarations and per-symbol/global/function COMDAT clauses.
 ir = re.sub(r"^\$[^\n]* = comdat [^\n]*\n", "", ir, flags=re.M)
-ir = re.sub(r", comdat(\([^)]*\))?", "", ir)
+ir = re.sub(r", comdat(?:\([^)]*\))?", "", ir)
+ir = "".join(strip_define_comdat(line) for line in ir.splitlines(keepends=True))
 
 # Rewrite ELF/COFF mangling prefix (e-m:e- / e-m:w-) to Mach-O (e-m:o-) and set Mach-O MSVC triple.
 ir = re.sub(r'^(target datalayout = ")e-m:[ew]-', r'\1e-m:o-', ir, flags=re.M)
