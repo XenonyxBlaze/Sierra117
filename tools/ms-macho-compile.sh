@@ -129,7 +129,19 @@ import sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     ir = f.read()
 
-def strip_define_comdat(line: str) -> str:
+def macho_section_name(sec: str, default_seg: str) -> str:
+    if "," in sec:
+        return sec
+    if default_seg == "__DATA" and sec.startswith(".rdata"):
+        return "__TEXT,__const"
+    if default_seg == "__TEXT" and sec.startswith(".text"):
+        return "__TEXT,__text"
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", sec)[:16]
+    if not cleaned:
+        cleaned = "__text" if default_seg == "__TEXT" else "__data"
+    return f"{default_seg},{cleaned}"
+
+def rewrite_define_header(line: str) -> str:
     if not line.startswith("define "):
         return line
     at_idx = line.find("@")
@@ -167,14 +179,29 @@ def strip_define_comdat(line: str) -> str:
                 if depth == 0:
                     head = line[: j + 1]
                     tail = re.sub(r" comdat(?:\([^)]*\))?(?=[ \t\r\n{])", "", line[j + 1 :])
+                    tail = re.sub(
+                        r' section "([^",]+)"',
+                        lambda m: f' section "{macho_section_name(m.group(1), "__TEXT")}"',
+                        tail,
+                    )
                     return head + tail
         j += 1
     return line
 
-# Strip COMDAT group declarations and per-symbol/global/function COMDAT clauses.
+def rewrite_global_section(line: str) -> str:
+    if not line.startswith("@"):
+        return line
+    return re.sub(
+        r', section "([^",]+)"(?=(?:, [a-z_!]|$))',
+        lambda m: f', section "{macho_section_name(m.group(1), "__DATA")}"',
+        line,
+    )
+
+# Strip COMDAT group declarations and per-symbol/global/function COMDAT clauses,
+# and rewrite COFF section specifiers (e.g. "BINK", ".CRT$XCU") to Mach-O segment,section pairs.
 ir = re.sub(r"^\$[^\n]* = comdat [^\n]*\n", "", ir, flags=re.M)
 ir = re.sub(r", comdat(?:\([^)]*\))?", "", ir)
-ir = "".join(strip_define_comdat(line) for line in ir.splitlines(keepends=True))
+ir = "".join(rewrite_global_section(rewrite_define_header(line)) for line in ir.splitlines(keepends=True))
 
 # Rewrite ELF/COFF mangling prefix (e-m:e- / e-m:w-) to Mach-O (e-m:o-) and set Mach-O MSVC triple.
 ir = re.sub(r'^(target datalayout = ")e-m:[ew]-', r'\1e-m:o-', ir, flags=re.M)
