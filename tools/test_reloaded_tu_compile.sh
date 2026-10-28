@@ -91,7 +91,11 @@ HALO3_FLAGS=(
 HALO3_INCLUDES=(
     "-I$RELOADED_ROOT/port/sdk/include"
     "-I$RELOADED_ROOT/include"
-    -isystem "$RELOADED_ROOT/port/sdk/xdk-compat/include/xbox"
+)
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    HALO3_INCLUDES+=(-isystem "$RELOADED_ROOT/port/sdk/xdk-compat/include/xbox")
+fi
+HALO3_INCLUDES+=(
     -isystem "$RELOADED_ROOT/metadata/judge-inputs"
     -isystem "$RELOADED_ROOT/port/sdk/xbox-api/include"
 )
