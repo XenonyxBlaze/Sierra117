@@ -118,6 +118,7 @@ ir_macho="$tmp/unit_macho.ll"
     ${lang_args[@]+"${lang_args[@]}"} \
     ${forward_args[@]+"${forward_args[@]}"} \
     --target=x86_64-pc-windows-msvc-elf \
+    -femulated-tls \
     -S -emit-llvm \
     -o "$ir_raw"
 
@@ -185,6 +186,7 @@ PY
 
 clang++ \
     --target=x86_64-pc-windows-msvc-macho \
+    -femulated-tls \
     -x ir \
     -Wno-override-module \
     ${backend_args[@]+"${backend_args[@]}"} \
