@@ -178,8 +178,13 @@ int main(void)
         CHECK(gpu_image_view(gpu, bc1_img) != GPU_NULL_HANDLE, "BC1 image_view valid");
         gpu_image_destroy(gpu, bc1_img);
 
-        // 5. Verify unimplemented stub behavior is clean
-        CHECK(gpu_frame_begin(gpu) == k_gpu_unsupported, "stub frame_begin returns k_gpu_unsupported");
+        // 5. Verify frame ring lifecycle works cleanly
+        CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "frame_begin returns k_gpu_ok");
+        CHECK(gpu_frame_wait(gpu, gpu_frame_index(gpu)) == k_gpu_not_ready,
+              "frame_wait on recording slot returns k_gpu_not_ready");
+        CHECK(gpu_frame_end(gpu, 1) == k_gpu_ok, "frame_end returns k_gpu_ok");
+        CHECK(gpu_frame_wait(gpu, gpu_frame_index(gpu)) == k_gpu_ok,
+              "frame_wait after frame_end returns k_gpu_ok");
 
         s_gpu_stats stats = {};
         gpu_get_stats(gpu, &stats);

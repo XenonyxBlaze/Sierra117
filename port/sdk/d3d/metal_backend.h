@@ -31,6 +31,34 @@ void metal_gpu_backend_destroy(s_gpu_backend *gpu);
  * accounting for device capabilities such as Depth24Stencil8 and BC compression. */
 uint32_t metal_pixel_format_from_gpu(const s_gpu_backend *gpu, uint32_t format);
 
+/* Dynamic state helpers for Metal 3 render command encoders. */
+void metal_cmd_set_blend_constants(s_gpu_backend *gpu, const float constants[4]);
+void metal_cmd_set_stencil_reference(s_gpu_backend *gpu, uint32_t front_ref, uint32_t back_ref);
+void metal_cmd_set_depth_bias(s_gpu_backend *gpu, float constant_factor, float slope_factor, float clamp);
+
+/* Standalone MSL shader compilation, bind-layout, and compute pipeline helpers. */
+struct s_metal_bind_layout_entry {
+    uint32_t binding;
+    uint32_t type;   /* e_gpu_binding_type */
+    uint32_t stages; /* e_gpu_stage bitmask (0 = all stages) */
+    uint32_t count;  /* array element count (0 or 1 = 1) */
+};
+
+gpu_shader metal_shader_create_msl(s_gpu_backend *gpu, const void *source, size_t size, const char *entry_point);
+void metal_shader_destroy(s_gpu_backend *gpu, gpu_shader shader);
+
+gpu_bind_layout metal_bind_layout_create(s_gpu_backend *gpu, const struct s_metal_bind_layout_entry *entries,
+                                         uint32_t entry_count);
+void metal_bind_layout_destroy(s_gpu_backend *gpu, gpu_bind_layout layout);
+
+gpu_pipeline_layout metal_pipeline_layout_create(s_gpu_backend *gpu, const gpu_bind_layout *layouts,
+                                                 uint32_t layout_count);
+void metal_pipeline_layout_destroy(s_gpu_backend *gpu, gpu_pipeline_layout layout);
+
+s_gpu_pipeline *metal_compute_pipeline_create(s_gpu_backend *gpu, gpu_shader module, const char *entry,
+                                              gpu_pipeline_layout layout, uint32_t tg_x, uint32_t tg_y,
+                                              uint32_t tg_z);
+
 #ifdef __cplusplus
 }
 #endif
