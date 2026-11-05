@@ -139,6 +139,8 @@ def macho_section_name(sec: str, default_seg: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", sec)[:16]
     if not cleaned:
         cleaned = "__text" if default_seg == "__TEXT" else "__data"
+    if default_seg == "__TEXT":
+        return f"__TEXT,{cleaned},regular,pure_instructions"
     return f"{default_seg},{cleaned}"
 
 def rewrite_define_header(line: str) -> str:
@@ -197,11 +199,54 @@ def rewrite_global_section(line: str) -> str:
         line,
     )
 
+def _macho_asm_sym(sym: str, quoted: bool) -> str:
+    if not sym.startswith("_") and not sym.startswith("."):
+        sym = "_" + sym
+    return f'"{sym}"' if quoted else sym
+
+def _rewrite_asm_stmt(stmt: str) -> str:
+    stmt = re.sub(
+        r'(\.globl\s+)(?:"([^"]+)"|([A-Za-z$._?@][A-Za-z0-9$._?@]*))',
+        lambda m: m.group(1) + _macho_asm_sym(
+            m.group(2) if m.group(2) is not None else m.group(3),
+            m.group(2) is not None,
+        ),
+        stmt,
+    )
+    stmt = re.sub(
+        r'(\.set\s+)(?:"([^"]+)"|([A-Za-z$._?@][A-Za-z0-9$._?@]*))(\s*,\s*)(?:"([^"]+)"|([A-Za-z$._?@][A-Za-z0-9$._?@]*))',
+        lambda m: (
+            m.group(1)
+            + _macho_asm_sym(m.group(2) if m.group(2) is not None else m.group(3), m.group(2) is not None)
+            + m.group(4)
+            + _macho_asm_sym(m.group(5) if m.group(5) is not None else m.group(6), m.group(5) is not None)
+        ),
+        stmt,
+    )
+    return stmt
+
+def rewrite_module_asm(line: str) -> str:
+    m = re.match(r'^(module asm ")(.*)("(?:\r?\n)?)$', line)
+    if not m:
+        return line
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    decoded = re.sub(r"\\([0-9A-Fa-f]{2})", lambda hm: chr(int(hm.group(1), 16)), body)
+    rewritten = "\n".join(_rewrite_asm_stmt(s) for s in decoded.split("\n"))
+    encoded = "".join(
+        ch if (32 <= ord(ch) < 127 and ch not in ('"', "\\")) else f"\\{ord(ch):02X}"
+        for ch in rewritten
+    )
+    return prefix + encoded + suffix
+
 # Strip COMDAT group declarations and per-symbol/global/function COMDAT clauses,
-# and rewrite COFF section specifiers (e.g. "BINK", ".CRT$XCU") to Mach-O segment,section pairs.
+# rewrite COFF section specifiers (e.g. "BINK", ".CRT$XCU") to Mach-O segment,section pairs,
+# and add Mach-O leading `_` to module-level inline asm .globl/.set symbol aliases.
 ir = re.sub(r"^\$[^\n]* = comdat [^\n]*\n", "", ir, flags=re.M)
 ir = re.sub(r", comdat(?:\([^)]*\))?", "", ir)
-ir = "".join(rewrite_global_section(rewrite_define_header(line)) for line in ir.splitlines(keepends=True))
+ir = "".join(
+    rewrite_module_asm(rewrite_global_section(rewrite_define_header(line)))
+    for line in ir.splitlines(keepends=True)
+)
 
 # Rewrite ELF/COFF mangling prefix (e-m:e- / e-m:w-) to Mach-O (e-m:o-) and set Mach-O MSVC triple.
 ir = re.sub(r'^(target datalayout = ")e-m:[ew]-', r'\1e-m:o-', ir, flags=re.M)
