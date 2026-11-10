@@ -12,6 +12,10 @@ typedef struct port_sdl3_window port_sdl3_window;
  * and caches the backing CAMetalLayer* (void *). Returns NULL on failure. */
 port_sdl3_window *port_sdl3_window_create(const char *title, unsigned int width, unsigned int height, int resizable);
 
+/* Same as port_sdl3_window_create, with SDL_WINDOW_HIDDEN for offscreen/CI swapchain tests. */
+port_sdl3_window *port_sdl3_window_create_hidden(const char *title, unsigned int width, unsigned int height,
+                                                  int resizable);
+
 /* Destroys the SDL_MetalView, SDL_Window, and owned SDL video state. */
 void port_sdl3_window_destroy(port_sdl3_window *win);
 
