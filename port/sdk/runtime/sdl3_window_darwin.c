@@ -38,7 +38,8 @@ static void sdl3_refresh_extent(port_sdl3_window *win, int bump_revision)
     }
 }
 
-port_sdl3_window *port_sdl3_window_create(const char *title, unsigned int width, unsigned int height, int resizable)
+static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned int width, unsigned int height,
+                                                      int resizable, int hidden)
 {
     if (width == 0 || height == 0)
         return 0;
@@ -57,6 +58,8 @@ port_sdl3_window *port_sdl3_window_create(const char *title, unsigned int width,
     SDL_WindowFlags flags = SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (resizable)
         flags |= SDL_WINDOW_RESIZABLE;
+    if (hidden)
+        flags |= SDL_WINDOW_HIDDEN;
 
     SDL_Window *window = SDL_CreateWindow(title != 0 ? title : "Halo 3", (int)width, (int)height, flags);
     if (window == 0) {
@@ -103,6 +106,17 @@ port_sdl3_window *port_sdl3_window_create(const char *title, unsigned int width,
     win->owns_sdl_video = owns_video;
     sdl3_refresh_extent(win, 0);
     return win;
+}
+
+port_sdl3_window *port_sdl3_window_create(const char *title, unsigned int width, unsigned int height, int resizable)
+{
+    return sdl3_window_create_internal(title, width, height, resizable, 0);
+}
+
+port_sdl3_window *port_sdl3_window_create_hidden(const char *title, unsigned int width, unsigned int height,
+                                                  int resizable)
+{
+    return sdl3_window_create_internal(title, width, height, resizable, 1);
 }
 
 void port_sdl3_window_destroy(port_sdl3_window *win)

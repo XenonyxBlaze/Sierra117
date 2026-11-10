@@ -15,6 +15,22 @@ extern "C" {
 /* Backend kind identifier (extends e_gpu_backend_kind in gpu_backend.h). */
 #define k_gpu_backend_metal 3u
 
+/* Renderer selection identifier (extends e_gpu_renderer in gpu_backend.h). */
+#define k_gpu_renderer_metal 3u
+
+/* Window system identifier for Cocoa/Metal CAMetalLayer surfaces (extends e_gpu_window_system). */
+#define k_gpu_window_system_cocoa 6u
+#define k_gpu_window_system_metal 6u
+
+/* Optional extended create-info flag indicating s_metal_gpu_backend_create_info is passed
+ * so metal_gpu_backend_create can attach ca_metal_layer at creation time. */
+#define METAL_CREATE_INFO_LAYER_FLAG 0x80000000u
+
+struct s_metal_gpu_backend_create_info {
+    struct s_gpu_backend_create_info base;
+    void *ca_metal_layer;
+};
+
 /* Shader pack module format for Metal Shading Language ("MSL " little-endian). */
 #define SHADER_PACK_MODULE_FORMAT_MSL 0x204c534du
 
@@ -26,6 +42,15 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
 
 /* Destroys a Metal GPU backend created by metal_gpu_backend_create. */
 void metal_gpu_backend_destroy(s_gpu_backend *gpu);
+
+/* Attaches or replaces the CAMetalLayer* (void *) used for swapchain presentation. */
+void metal_gpu_backend_set_layer(s_gpu_backend *gpu, void *ca_metal_layer);
+
+/* Resizes an active CAMetalLayer swapchain without tearing down the surface. */
+gpu_result metal_swapchain_resize(s_gpu_backend *gpu, uint32_t width, uint32_t height);
+
+/* Returns the s_gpu_image wrapping the currently acquired CAMetalDrawable texture, or NULL. */
+s_gpu_image *metal_swapchain_current_image(s_gpu_backend *gpu);
 
 /* Translates an e_gpu_format value into its runtime MTLPixelFormat (as uint32_t),
  * accounting for device capabilities such as Depth24Stencil8 and BC compression. */

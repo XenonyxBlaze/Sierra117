@@ -647,6 +647,18 @@ struct s_metal_state {
     id<MTLSamplerState> blit_sampler;
     id<MTLRenderPipelineState> blit_pso;
     MTLPixelFormat blit_pso_format;
+
+    // CAMetalLayer swapchain state
+    CAMetalLayer *layer;
+    id<CAMetalDrawable> current_drawable;
+    s_gpu_image *swapchain_image;
+    MTLPixelFormat swapchain_pixel_format;
+    uint32_t swapchain_width;
+    uint32_t swapchain_height;
+    uint32_t swapchain_vsync;
+    bool swapchain_active;
+    bool drawable_presented;
+    bool present_pending;
 };
 
 struct s_metal_gpu {
@@ -942,6 +954,20 @@ void op_destroy(s_gpu_backend *gpu)
                 m->has_xenos_layout = false;
             }
             m->ds_cache.clear();
+            m->current_drawable = nil;
+            if (m->swapchain_image != 0) {
+                m->swapchain_image->swizzled_view = nil;
+                m->swapchain_image->array_view = nil;
+                m->swapchain_image->sampled_view = nil;
+                m->swapchain_image->view = nil;
+                m->swapchain_image->texture = nil;
+                delete m->swapchain_image;
+                m->swapchain_image = 0;
+            }
+            m->layer = nil;
+            m->swapchain_active = false;
+            m->drawable_presented = false;
+            m->present_pending = false;
             m->binary_archive = nil;
             m->blit_pso = nil;
             m->blit_sampler = nil;
@@ -2545,6 +2571,8 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         f.serial = ++m->frame_serial;
         m->active_cb = cb;
         m->recording = 1u;
+        if (m->drawable_presented)
+            m->present_pending = false;
         m->encoder_kind = k_encoder_none;
         m->render_enc = nil;
         m->compute_enc = nil;
@@ -2590,6 +2618,20 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
         m->active_cb = nil;
         f.command_buffer = nil;
         m->recording = 0u;
+
+        if (m->current_drawable != nil && !m->drawable_presented) {
+            [cb presentDrawable:m->current_drawable];
+            m->drawable_presented = true;
+            m->present_pending = true;
+            m->current_drawable = nil;
+            if (m->swapchain_image != 0) {
+                m->swapchain_image->swizzled_view = nil;
+                m->swapchain_image->array_view = nil;
+                m->swapchain_image->sampled_view = nil;
+                m->swapchain_image->view = nil;
+                m->swapchain_image->texture = nil;
+            }
+        }
 
         dispatch_semaphore_t sem = f.semaphore;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
@@ -3580,61 +3622,340 @@ int op_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_t record, ui
     return 0;
 }
 
-// ---- presentation (TODO(phase3)) ----
+// ---- presentation (CAMetalLayer swapchain) ----
+
+void op_swapchain_destroy(s_gpu_backend *gpu);
+
+void release_swapchain_drawable_refs(s_metal_state *m)
+{
+    if (m == 0)
+        return;
+    m->current_drawable = nil;
+    if (m->swapchain_image != 0) {
+        m->swapchain_image->swizzled_view = nil;
+        m->swapchain_image->array_view = nil;
+        m->swapchain_image->sampled_view = nil;
+        m->swapchain_image->view = nil;
+        m->swapchain_image->texture = nil;
+    }
+}
+
+void configure_metal_layer(s_metal_state *m, uint32_t width, uint32_t height, uint32_t vsync)
+{
+    if (m == 0 || m->layer == nil)
+        return;
+    m->layer.device = m->device;
+    m->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    m->layer.framebufferOnly = NO;
+    m->layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+    if (@available(macOS 10.13, *))
+        m->layer.displaySyncEnabled = (vsync != 0u) ? YES : NO;
+}
 
 gpu_result op_surface_create(s_gpu_backend *gpu, uint32_t window_system, void *display, uintptr_t window)
 {
-    // TODO(phase3): attach CAMetalLayer from SDL3 / NSView.
-    (void)gpu;
-    (void)window_system;
-    (void)display;
-    (void)window;
-    return k_gpu_unsupported;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0)
+        return k_gpu_error;
+
+    const uint32_t clean_ws = window_system & ~METAL_CREATE_INFO_LAYER_FLAG;
+    void *layer_ptr = (display != 0) ? display : (void *)window;
+
+    if ((clean_ws == k_gpu_window_system_none || clean_ws == k_gpu_window_system_headless) && layer_ptr == 0) {
+        op_swapchain_destroy(gpu);
+        m->layer = nil;
+        return k_gpu_ok;
+    }
+
+    if (layer_ptr == 0) {
+        log_text(m, "metal: surface_create called without a CAMetalLayer pointer (ws=%u)", clean_ws);
+        return k_gpu_unsupported;
+    }
+
+    @autoreleasepool {
+        id obj = (__bridge id)layer_ptr;
+        if (![obj isKindOfClass:[CAMetalLayer class]]) {
+            log_text(m, "metal: surface_create pointer is not a CAMetalLayer (ws=%u)", clean_ws);
+            return k_gpu_unsupported;
+        }
+        metal_gpu_backend_set_layer(gpu, layer_ptr);
+        return k_gpu_ok;
+    }
 }
 
 void op_surface_destroy(s_gpu_backend *gpu)
 {
-    // TODO(phase3)
-    (void)gpu;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0)
+        return;
+    op_swapchain_destroy(gpu);
+    m->layer = nil;
 }
 
 gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync)
 {
-    // TODO(phase3): configure CAMetalLayer drawableSize and displaySyncEnabled.
-    (void)gpu;
-    (void)width;
-    (void)height;
-    (void)vsync;
-    return k_gpu_unsupported;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->device == nil)
+        return k_gpu_error;
+    if (m->layer == nil) {
+        log_text(m, "metal: swapchain_create without an attached CAMetalLayer");
+        return k_gpu_surface_lost;
+    }
+
+    @autoreleasepool {
+        if (m->swapchain_active)
+            op_wait_idle(gpu);
+        release_swapchain_drawable_refs(m);
+
+        uint32_t w = width;
+        uint32_t h = height;
+        if (w == 0u || h == 0u) {
+            CGSize existing = m->layer.drawableSize;
+            if (existing.width > 0.0 && existing.height > 0.0) {
+                w = (uint32_t)existing.width;
+                h = (uint32_t)existing.height;
+            } else {
+                w = w == 0u ? 8u : w;
+                h = h == 0u ? 8u : h;
+            }
+        }
+
+        configure_metal_layer(m, w, h, vsync);
+        m->swapchain_pixel_format = MTLPixelFormatBGRA8Unorm;
+        m->swapchain_width = w;
+        m->swapchain_height = h;
+        m->swapchain_vsync = vsync;
+        m->swapchain_active = true;
+        m->drawable_presented = false;
+        m->present_pending = false;
+        return k_gpu_ok;
+    }
 }
 
 void op_swapchain_destroy(s_gpu_backend *gpu)
 {
-    // TODO(phase3)
-    (void)gpu;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0)
+        return;
+    @autoreleasepool {
+        if (m->swapchain_active)
+            op_wait_idle(gpu);
+        release_swapchain_drawable_refs(m);
+        if (m->swapchain_image != 0) {
+            delete m->swapchain_image;
+            m->swapchain_image = 0;
+        }
+        m->swapchain_active = false;
+        m->swapchain_width = 0u;
+        m->swapchain_height = 0u;
+        m->drawable_presented = false;
+        m->present_pending = false;
+    }
 }
 
 gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
 {
-    // TODO(phase3): nextDrawable on CAMetalLayer.
-    (void)gpu;
     if (out_image_index != 0)
         *out_image_index = 0u;
-    return k_gpu_unsupported;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->device == nil)
+        return k_gpu_error;
+    if (m->layer == nil) {
+        log_text(m, "metal: swapchain_acquire without an attached CAMetalLayer");
+        return k_gpu_surface_lost;
+    }
+    if (!m->swapchain_active) {
+        log_text(m, "metal: swapchain_acquire called before swapchain_create");
+        return k_gpu_error;
+    }
+
+    if (m->current_drawable != nil && !m->drawable_presented) {
+        if (out_image_index != 0)
+            *out_image_index = 0u;
+        return k_gpu_ok;
+    }
+
+    @autoreleasepool {
+        release_swapchain_drawable_refs(m);
+
+        id<CAMetalDrawable> drawable = [m->layer nextDrawable];
+        if (drawable == nil || drawable.texture == nil) {
+            log_text(m, "metal: [CAMetalLayer nextDrawable] returned nil (timeout or headless surface)");
+            return k_gpu_not_ready;
+        }
+
+        id<MTLTexture> tex = drawable.texture;
+        if (m->swapchain_image == 0) {
+            m->swapchain_image = new (std::nothrow) s_gpu_image{};
+            if (m->swapchain_image == 0)
+                return k_gpu_out_of_memory;
+        }
+
+        s_gpu_image *img = m->swapchain_image;
+        img->texture = tex;
+        img->view = [tex newTextureViewWithPixelFormat:tex.pixelFormat];
+        if (img->view == nil)
+            img->view = tex;
+        img->sampled_view = img->view;
+        img->array_view = nil;
+        img->swizzled_view = nil;
+        img->swizzled_swizzle = 0u;
+        img->pixel_format = tex.pixelFormat;
+        img->desc = {};
+        img->desc.view_type = k_gpu_view_2d;
+        img->desc.format = (tex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB)
+                               ? k_gpu_format_b8g8r8a8_srgb
+                               : k_gpu_format_b8g8r8a8_unorm;
+        img->desc.width = (uint32_t)tex.width;
+        img->desc.height = (uint32_t)tex.height;
+        img->desc.depth = 1u;
+        img->desc.mip_levels = 1u;
+        img->desc.array_layers = 1u;
+        img->desc.usage = k_gpu_image_color_attachment | k_gpu_image_transfer_dst |
+                          k_gpu_image_transfer_src | k_gpu_image_sampled;
+
+        m->current_drawable = drawable;
+        m->drawable_presented = false;
+        m->present_pending = false;
+        if (out_image_index != 0)
+            *out_image_index = 0u;
+        return k_gpu_ok;
+    }
 }
 
 void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)target;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->recording == 0 || m->active_cb == nil || target == 0 || target->color == 0)
+        return;
+    if (m->current_drawable == nil || m->swapchain_image == 0 || m->swapchain_image->texture == nil) {
+        log_text(m, "metal: cmd_blit_to_swapchain called before swapchain_acquire");
+        return;
+    }
+
+    @autoreleasepool {
+        if (m->rendering != 0) {
+            end_active_encoder(m);
+            m->rendering = 0u;
+            m->rendering_width = 0u;
+            m->rendering_height = 0u;
+        }
+
+        s_gpu_image *src = target->color;
+        s_gpu_image *dst = m->swapchain_image;
+        const uint32_t sw = dst->desc.width != 0u ? dst->desc.width : m->swapchain_width;
+        const uint32_t sh = dst->desc.height != 0u ? dst->desc.height : m->swapchain_height;
+        const uint32_t tw = target->width != 0u ? target->width : src->desc.width;
+        const uint32_t th = target->height != 0u ? target->height : src->desc.height;
+        if (sw == 0u || sh == 0u || tw == 0u || th == 0u)
+            return;
+
+        if (sw == tw && sh == th && src->pixel_format == dst->pixel_format) {
+            id<MTLBlitCommandEncoder> blit = ensure_blit_encoder(m, "cmd_blit_to_swapchain");
+            if (blit == nil)
+                return;
+            [blit copyFromTexture:src->texture
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(tw, th, 1)
+                        toTexture:dst->texture
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            return;
+        }
+
+        // Preserve display aspect ratio (16:9 for Halo 3's 1152x640 9:5 back buffer, else target's own aspect).
+        uint32_t dst_x = 0u, dst_y = 0u, dst_w = sw, dst_h = sh;
+        const uint64_t aspect_num = ((uint64_t)tw * 5u == (uint64_t)th * 9u) ? 16u : (uint64_t)tw;
+        const uint64_t aspect_den = ((uint64_t)tw * 5u == (uint64_t)th * 9u) ? 9u : (uint64_t)th;
+        if ((uint64_t)sw * aspect_den > (uint64_t)sh * aspect_num) {
+            dst_h = sh;
+            dst_w = (uint32_t)(((uint64_t)sh * aspect_num + aspect_den / 2u) / aspect_den);
+            if (dst_w == 0u)
+                dst_w = 1u;
+            if (dst_w > sw)
+                dst_w = sw;
+            dst_x = (sw - dst_w) / 2u;
+        } else if ((uint64_t)sw * aspect_den < (uint64_t)sh * aspect_num) {
+            dst_w = sw;
+            dst_h = (uint32_t)(((uint64_t)sw * aspect_den + aspect_num / 2u) / aspect_num);
+            if (dst_h == 0u)
+                dst_h = 1u;
+            if (dst_h > sh)
+                dst_h = sh;
+            dst_y = (sh - dst_h) / 2u;
+        }
+
+        end_active_encoder(m);
+        if (!ensure_blit_pipeline(m, dst->pixel_format))
+            return;
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = dst->texture;
+        rpd.colorAttachments[0].level = 0;
+        rpd.colorAttachments[0].slice = 0;
+        if (dst_w < sw || dst_h < sh) {
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        } else {
+            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        }
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [m->active_cb renderCommandEncoderWithDescriptor:rpd];
+        if (enc == nil)
+            return;
+        [enc setRenderPipelineState:m->blit_pso];
+        [enc setViewport:MTLViewport{ (double)dst_x, (double)dst_y, (double)dst_w, (double)dst_h, 0.0, 1.0 }];
+        const float uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+        [enc setVertexBytes:uv length:sizeof(uv) atIndex:0];
+        [enc setFragmentTexture:(src->sampled_view != nil ? src->sampled_view : src->texture) atIndex:0];
+        [enc setFragmentSamplerState:m->blit_sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
 }
 
 gpu_result op_swapchain_present(s_gpu_backend *gpu)
 {
-    // TODO(phase3)
-    (void)gpu;
-    return k_gpu_unsupported;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->queue == nil)
+        return k_gpu_error;
+    if (m->layer == nil || !m->swapchain_active)
+        return k_gpu_surface_lost;
+
+    @autoreleasepool {
+        if (m->recording != 0 && m->active_cb != nil && m->current_drawable != nil && !m->drawable_presented) {
+            end_active_encoder(m);
+            m->rendering = 0u;
+            m->rendering_width = 0u;
+            m->rendering_height = 0u;
+            [m->active_cb presentDrawable:m->current_drawable];
+            m->drawable_presented = true;
+            m->present_pending = false;
+            release_swapchain_drawable_refs(m);
+            return k_gpu_ok;
+        }
+        if (m->present_pending) {
+            m->present_pending = false;
+            return k_gpu_ok;
+        }
+        if (m->recording == 0 && m->current_drawable != nil && !m->drawable_presented) {
+            id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+            if (cb == nil)
+                return k_gpu_error;
+            [cb presentDrawable:m->current_drawable];
+            [cb commit];
+            m->drawable_presented = true;
+            m->present_pending = false;
+            release_swapchain_drawable_refs(m);
+            return k_gpu_ok;
+        }
+        log_text(m, "metal: swapchain_present without an acquired drawable");
+        return k_gpu_error;
+    }
 }
 
 // ---- operations table ----
@@ -3849,6 +4170,13 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
 
         populate_caps(&self->base.caps, dev, info);
 
+        if (info != 0 && (info->window_system & METAL_CREATE_INFO_LAYER_FLAG) != 0u) {
+            const struct s_metal_gpu_backend_create_info *minfo =
+                (const struct s_metal_gpu_backend_create_info *)info;
+            if (minfo->ca_metal_layer != 0)
+                metal_gpu_backend_set_layer(&self->base, minfo->ca_metal_layer);
+        }
+
         log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, BC=%u, D24S8=%u)",
                  self->base.caps.device_name,
                  self->base.caps.api_major,
@@ -3866,6 +4194,55 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
 void metal_gpu_backend_destroy(s_gpu_backend *gpu)
 {
     op_destroy(gpu);
+}
+
+void metal_gpu_backend_set_layer(s_gpu_backend *gpu, void *ca_metal_layer)
+{
+    s_metal_state *m = mtl(gpu);
+    if (m == 0)
+        return;
+    @autoreleasepool {
+        if (ca_metal_layer == 0) {
+            op_swapchain_destroy(gpu);
+            m->layer = nil;
+            return;
+        }
+        CAMetalLayer *new_layer = (__bridge CAMetalLayer *)ca_metal_layer;
+        if (m->layer == new_layer)
+            return;
+        op_swapchain_destroy(gpu);
+        m->layer = new_layer;
+        m->layer.device = m->device;
+        m->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        m->layer.framebufferOnly = NO;
+    }
+}
+
+gpu_result metal_swapchain_resize(s_gpu_backend *gpu, uint32_t width, uint32_t height)
+{
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->layer == nil)
+        return k_gpu_surface_lost;
+    if (width == 0u || height == 0u)
+        return k_gpu_ok;
+    @autoreleasepool {
+        if (m->swapchain_active)
+            op_wait_idle(gpu);
+        release_swapchain_drawable_refs(m);
+        configure_metal_layer(m, width, height, m->swapchain_vsync);
+        m->swapchain_width = width;
+        m->swapchain_height = height;
+        m->swapchain_active = true;
+        return k_gpu_ok;
+    }
+}
+
+s_gpu_image *metal_swapchain_current_image(s_gpu_backend *gpu)
+{
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->current_drawable == nil || m->swapchain_image == 0 || m->swapchain_image->texture == nil)
+        return 0;
+    return m->swapchain_image;
 }
 
 uint32_t metal_pixel_format_from_gpu(const s_gpu_backend *gpu, uint32_t format)
