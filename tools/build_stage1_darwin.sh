@@ -236,6 +236,8 @@ run_compile_worker() {
             local c_std=()
             if [[ "$(basename "$src")" == "hd_font.c" ]]; then
                 c_std+=(-std=c23)
+            elif [[ "$(basename "$src")" == "hd_font_darwin.c" ]]; then
+                c_std+=(-I/opt/local/include/freetype2)
             fi
             clang "${DARWIN_COMMON_FLAGS[@]}" \
                 -Wall -Wextra -Werror \
