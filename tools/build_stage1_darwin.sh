@@ -12,9 +12,10 @@
 #   4. halo3_data    (port/data/*.cpp)
 #   5. halo3_gpu     (port/shaders/*.cpp, port/sdk/d3d/{gpu,xenos,vulkan}_*.cpp, metal_backend.mm,
 #                     plus gpu_backend_darwin.cpp if present)
+#   6. halo3_extra   (port/probe/extra/*.cpp)
 #
 # Stage-1 Link (unless --compile-only):
-#   1. llvm-objcopy --redefine-syms on halo3_game + halo3_sdk objects (ms_libc_darwin64.map + _main -> _port_game_main)
+#   1. llvm-objcopy --redefine-syms on halo3_game + halo3_sdk + halo3_extra objects (ms_libc_darwin64.map + _main -> _port_game_main)
 #   2. Apple ld trial link -> collect undefined symbols
 #   3. stubgen_macho64.py + datagen survey against metadata/matching/data-owners.tsv & default.pe
 #   4. Final Apple ld link -> /Users/ibm/projects/halo3/halo-3-macos/build/halo3
@@ -205,7 +206,7 @@ run_compile_worker() {
 
     local rc=0
     case "$kind" in
-        game|sdk)
+        game|sdk|extra)
             local unit_args=()
             if [[ "$kind" == "game" ]]; then
                 local flags_line
@@ -216,6 +217,12 @@ run_compile_worker() {
                 if [[ "$flags_line" =~ [[:space:]]/J([[:space:]]|$) ]]; then
                     unit_args+=(-funsigned-char)
                 fi
+            elif [[ "$kind" == "extra" ]]; then
+                unit_args+=(
+                    -include "$RELOADED_ROOT/port/sdk/runtime/port_abi.h"
+                    -iquote "$REPO_ROOT/port/sdk"
+                    -iquote "$RELOADED_ROOT/port/sdk"
+                )
             else
                 unit_args+=(-include "$RELOADED_ROOT/port/sdk/runtime/port_abi.h")
             fi
@@ -510,6 +517,15 @@ if os.path.isfile(metal_mm):
     jobs.append(("gpu_mm", metal_mm, obj, rel))
     host_objs.append(obj)
 
+# 6. halo3_extra: port/probe/extra/*.cpp (MS-ABI probe/UI units matching probe64.sh, omitting xdk-compat)
+for src in sorted(glob.glob(os.path.join(reloaded_root, "port/probe/extra/*.cpp"))):
+    rel = os.path.relpath(src, reloaded_root).replace(os.sep, "/")
+    obj = os.path.join(obj_root, "obj", "extra", rel[:-4] + ".o")
+    redef_obj = os.path.join(obj_root, "redef", "extra", rel[:-4] + ".o")
+    jobs.append(("extra", src, obj, rel))
+    redef_jobs.append((obj, redef_obj))
+    redef_objs.append(redef_obj)
+
 jobs.sort(key=lambda item: (item[0], item[3]))
 with open(manifest_path, "w", encoding="utf-8") as f:
     for kind, src, obj, rel in jobs:
@@ -566,7 +582,7 @@ for root, _, files in os.walk(obj_root):
 total_ok = sum(v["PASS"] + v["SKIP"] for v in counts.values())
 total_fail = sum(v["FAIL"] for v in counts.values())
 print(f"Compile finished in {elapsed:.2f}s: {total_ok}/{total_ok + total_fail} ready ({total_fail} failed)")
-for kind in ("game", "sdk", "runtime", "data", "gpu", "gpu_mm"):
+for kind in ("game", "sdk", "extra", "runtime", "data", "gpu", "gpu_mm"):
     if kind in counts:
         c = counts[kind]
         print(f"  {kind:8s}: {c['PASS']} compiled, {c['SKIP']} cached, {c['FAIL']} failed")
@@ -671,7 +687,7 @@ def rank(item):
         return (1, norm)
     if "/obj/gpu/" in norm:
         return (2, norm)
-    if "/redef/sdk/" in norm:
+    if "/redef/sdk/" in norm or "/redef/extra/" in norm:
         return (3, norm)
     if "/tu/graphicslibxbox/" in norm:
         return (4, norm)
@@ -724,6 +740,10 @@ if [[ ! -x "$DATAGEN" ]] || [[ "$RELOADED_ROOT/port/tools/datagen/main.odin" -nt
     odin build "$RELOADED_ROOT/port/tools/datagen" -out:"$DATAGEN" -o:speed
 fi
 
+LINK_FLAGS=(
+    -Wl,-pagezero_size,0x10000
+)
+
 LINK_LIBS=(
     -lpthread
     -L/opt/local/lib
@@ -737,6 +757,7 @@ LINK_LIBS=(
 # 1. Trial link (Apple ld)
 echo "=== stage1-darwin: trial link ==="
 clang++ --target=x86_64-apple-darwin -mmacosx-version-min=14.4 \
+    "${LINK_FLAGS[@]}" \
     -Wl,-filelist,"$LINK_DIR/objects.txt" \
     "${LINK_LIBS[@]}" \
     -o "$LINK_DIR/trial" > "$LINK_DIR/trial.log" 2>&1 || true
@@ -824,6 +845,7 @@ if grep -qvE '^[[:space:]]*(#|$)' "$LINK_DIR/aliases.ld"; then
 fi
 
 if ! clang++ --target=x86_64-apple-darwin -mmacosx-version-min=14.4 \
+    "${LINK_FLAGS[@]}" \
     -Wl,-filelist,"$LINK_DIR/objects.txt" \
     "$LINK_DIR/stubs.o" \
     ${ALIAS_ARGS[@]+"${ALIAS_ARGS[@]}"} \
