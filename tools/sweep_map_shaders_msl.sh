@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Extract all unique retail Xenos SPIR-V modules from mainmenu.map + default.pe via
+# Extract all unique retail Xenos SPIR-V modules from <map>.map + default.pe via
 # shaderpack --xenos, translate each to MSL 3.0 via spirv-cross in parallel, and
 # validate every emitted .metal source with MTLDevice.makeLibrary (MTLLanguageVersion.version3_0).
 set -uo pipefail
@@ -8,7 +8,8 @@ SHADERPACK="${SHADERPACK:-/Users/ibm/projects/halo3/halo-3-macos/build/tools/sha
 MAPS_DIR="${MAPS_DIR:-/Users/ibm/projects/halo3/halo-3-macos/local/disc/maps}"
 MAP_NAME="${MAP_NAME:-mainmenu}"
 EXECUTABLE="${EXECUTABLE:-/Users/ibm/projects/halo3/halo-3-macos/local/reference/default.pe}"
-OUT_DIR="${OUT_DIR:-/Users/ibm/projects/halo3/halo-3-macos/build/shader-sweep}"
+OUT_DIR_SET="${OUT_DIR+x}"
+OUT_DIR="${OUT_DIR:-}"
 SPIRV_CROSS="${SPIRV_CROSS:-/opt/local/bin/spirv-cross}"
 JOBS="${JOBS:-8}"
 STRICT_ALL="${STRICT_ALL:-0}"
@@ -29,6 +30,54 @@ if [[ "${1:-}" == "--worker" ]]; then
         printf 'FAIL\t%s\n' "$base" > "$status_out"
     fi
     exit 0
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --map)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --map requires an argument" >&2
+                exit 2
+            fi
+            MAP_NAME="$2"
+            shift 2
+            ;;
+        --map=*)
+            MAP_NAME="${1#--map=}"
+            shift
+            ;;
+        --out)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --out requires an argument" >&2
+                exit 2
+            fi
+            OUT_DIR="$2"
+            OUT_DIR_SET="x"
+            shift 2
+            ;;
+        --out=*)
+            OUT_DIR="${1#--out=}"
+            OUT_DIR_SET="x"
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--map <name>] [--out <dir>]"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+MAP_NAME="${MAP_NAME%.map}"
+if [[ -z "$OUT_DIR_SET" || -z "$OUT_DIR" ]]; then
+    if [[ "$MAP_NAME" == "mainmenu" ]]; then
+        OUT_DIR="/Users/ibm/projects/halo3/halo-3-macos/build/shader-sweep"
+    else
+        OUT_DIR="/Users/ibm/projects/halo3/halo-3-macos/build/shader-sweep-$MAP_NAME"
+    fi
 fi
 
 if [[ ! -x "$SHADERPACK" ]]; then
