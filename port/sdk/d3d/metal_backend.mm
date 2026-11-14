@@ -6,6 +6,13 @@
 
 #include "metal_backend.h"
 
+#if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#include "helpers_msl.h"
+#pragma clang diagnostic pop
+#endif
+
 #if __has_include("xenos_spirv_abi.h")
 #include "xenos_spirv_abi.h"
 #else
@@ -50,6 +57,8 @@ struct s_gpu_image {
 
 struct s_metal_shader_func {
     std::string name;
+    bool has_alpha_test;
+    bool alpha_test_enable;
     id<MTLFunction> fn;
 };
 
@@ -58,6 +67,12 @@ struct s_metal_shader {
     id<MTLFunction> default_function;
     char default_entry[128];
     std::vector<s_metal_shader_func> functions;
+    std::vector<s_metal_binding_entry> bindings;
+};
+
+struct s_metal_helper_pipeline {
+    const char *name;
+    id<MTLComputePipelineState> pso;
 };
 
 struct s_metal_sampler {
@@ -115,6 +130,8 @@ struct s_metal_pipeline_handle {
     uint32_t tg_y;
     uint32_t tg_z;
     uint32_t vertex_streams;
+    bool has_cs_bindings;
+    std::vector<s_metal_binding_entry> cs_bindings;
 };
 
 struct s_gpu_pipeline {
@@ -128,6 +145,12 @@ struct s_gpu_pipeline {
     uint32_t tg_y;
     uint32_t tg_z;
     uint32_t vertex_streams;
+    bool has_vs_bindings;
+    bool has_fs_bindings;
+    bool has_cs_bindings;
+    std::vector<s_metal_binding_entry> vs_bindings;
+    std::vector<s_metal_binding_entry> fs_bindings;
+    std::vector<s_metal_binding_entry> cs_bindings;
 };
 
 struct s_gpu_render_target {
@@ -638,6 +661,7 @@ struct s_metal_state {
     std::vector<s_metal_ds_cache_entry> ds_cache;
     std::vector<s_metal_bind_group *> cached_bind_groups;
     std::vector<s_metal_shader *> pack_shaders;
+    std::vector<s_metal_helper_pipeline> helper_pipelines;
     const struct s_shader_pack *xenos_pack;
     s_gpu_xenos_layout xenos_layout;
     bool has_xenos_layout;
@@ -947,6 +971,7 @@ void op_destroy(s_gpu_backend *gpu)
             for (s_metal_shader *sh : m->pack_shaders)
                 delete sh;
             m->pack_shaders.clear();
+            m->helper_pipelines.clear();
             if (m->has_xenos_layout) {
                 delete (s_metal_pipeline_layout *)m->xenos_layout.layout;
                 delete (s_metal_bind_layout *)m->xenos_layout.constants;
@@ -1609,50 +1634,190 @@ s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t 
             sh->default_function = fn;
             strncpy(sh->default_entry, resolved_entry, sizeof(sh->default_entry) - 1u);
             sh->default_entry[sizeof(sh->default_entry) - 1u] = '\0';
-            sh->functions.push_back(s_metal_shader_func{ std::string(sh->default_entry), fn });
+            sh->functions.push_back(s_metal_shader_func{ std::string(sh->default_entry), false, false, fn });
         }
         return sh;
     }
 }
 
-id<MTLFunction> resolve_shader_function(s_metal_state *m, s_metal_shader *sh, const char *entry)
+id<MTLFunction> resolve_shader_function_impl(s_metal_state *m, s_metal_shader *sh, const char *entry,
+                                             bool specialize_alpha_test, bool alpha_test_enable)
 {
     if (sh == 0 || sh->library == nil)
         return nil;
-    if (entry == 0 || entry[0] == '\0') {
-        if (sh->default_function != nil)
-            return sh->default_function;
-        NSArray<NSString *> *names = sh->library.functionNames;
-        if (names.count > 0u) {
-            NSString *first = names[0];
-            id<MTLFunction> fn = [sh->library newFunctionWithName:first];
-            if (fn != nil) {
-                sh->default_function = fn;
-                const char *utf8 = first.UTF8String;
-                if (utf8 != 0) {
-                    strncpy(sh->default_entry, utf8, sizeof(sh->default_entry) - 1u);
-                    sh->default_entry[sizeof(sh->default_entry) - 1u] = '\0';
-                    sh->functions.push_back(s_metal_shader_func{ std::string(sh->default_entry), fn });
+
+    const char *resolved_entry = entry;
+    if (resolved_entry == 0 || resolved_entry[0] == '\0') {
+        if (sh->default_entry[0] != '\0') {
+            resolved_entry = sh->default_entry;
+        } else {
+            NSArray<NSString *> *names = sh->library.functionNames;
+            if (names.count == 0u)
+                return nil;
+            NSString *picked = names[0];
+            if (names.count > 1u) {
+                for (NSString *cand in names) {
+                    if ([cand isEqualToString:@"main0"] || [cand isEqualToString:@"main"]) {
+                        picked = cand;
+                        break;
+                    }
                 }
             }
-            return fn;
+            const char *utf8 = picked.UTF8String;
+            if (utf8 == 0)
+                return nil;
+            strncpy(sh->default_entry, utf8, sizeof(sh->default_entry) - 1u);
+            sh->default_entry[sizeof(sh->default_entry) - 1u] = '\0';
+            resolved_entry = sh->default_entry;
         }
-        return nil;
     }
 
+    id<MTLFunction> base_fn = nil;
     for (const s_metal_shader_func &it : sh->functions) {
-        if (it.name == entry)
+        if (!it.has_alpha_test && it.name == resolved_entry) {
+            base_fn = it.fn;
+            break;
+        }
+    }
+
+    if (base_fn == nil) {
+        @autoreleasepool {
+            base_fn = [sh->library newFunctionWithName:[NSString stringWithUTF8String:resolved_entry]];
+            if (base_fn == nil) {
+                log_text(m, "metal: shader function '%s' not found in MTLLibrary", resolved_entry);
+                return nil;
+            }
+            sh->functions.push_back(s_metal_shader_func{ std::string(resolved_entry), false, false, base_fn });
+            if (sh->default_function == nil && strcmp(resolved_entry, sh->default_entry) == 0)
+                sh->default_function = base_fn;
+        }
+    }
+
+    if (!specialize_alpha_test)
+        return base_fn;
+
+    bool has_fc0 = false;
+    @autoreleasepool {
+        NSDictionary<NSString *, MTLFunctionConstant *> *fcs = base_fn.functionConstantsDictionary;
+        if (fcs != nil) {
+            for (NSString *key in fcs) {
+                MTLFunctionConstant *fc = fcs[key];
+                if (fc != nil && fc.index == 0u) {
+                    has_fc0 = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!has_fc0)
+        return base_fn;
+
+    for (const s_metal_shader_func &it : sh->functions) {
+        if (it.has_alpha_test && it.alpha_test_enable == alpha_test_enable && it.name == resolved_entry)
             return it.fn;
     }
+
     @autoreleasepool {
-        id<MTLFunction> fn = [sh->library newFunctionWithName:[NSString stringWithUTF8String:entry]];
-        if (fn == nil) {
-            log_text(m, "metal: shader function '%s' not found in MTLLibrary", entry);
+        MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+        bool val = alpha_test_enable;
+        [fcv setConstantValue:&val type:MTLDataTypeBool atIndex:0];
+        NSError *err = nil;
+        id<MTLFunction> spec_fn =
+            [sh->library newFunctionWithName:[NSString stringWithUTF8String:resolved_entry]
+                              constantValues:fcv
+                                       error:&err];
+        if (spec_fn == nil) {
+            log_text(m, "metal: function_constant(0) specialization failed for '%s' (alpha_test=%u): %s",
+                     resolved_entry, (unsigned)alpha_test_enable,
+                     err != nil ? err.localizedDescription.UTF8String : "unknown error");
             return nil;
         }
-        sh->functions.push_back(s_metal_shader_func{ std::string(entry), fn });
-        return fn;
+        sh->functions.push_back(
+            s_metal_shader_func{ std::string(resolved_entry), true, alpha_test_enable, spec_fn });
+        return spec_fn;
     }
+}
+
+id<MTLFunction> resolve_shader_function(s_metal_state *m, s_metal_shader *sh, const char *entry)
+{
+    return resolve_shader_function_impl(m, sh, entry, false, false);
+}
+
+#if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
+void compile_helper_pipelines(s_metal_state *m)
+{
+    if (m == 0 || m->device == nil)
+        return;
+
+    m->helper_pipelines.clear();
+    m->helper_pipelines.reserve(k_helper_msl_count);
+
+    @autoreleasepool {
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        if ([m->device supportsFamily:MTLGPUFamilyMetal3])
+            opts.languageVersion = MTLLanguageVersion3_0;
+
+        for (size_t i = 0u; i < k_helper_msl_count; i++) {
+            const s_helper_msl_entry &entry = k_helper_msl_entries[i];
+            NSString *src = [[NSString alloc] initWithBytes:entry.source
+                                                     length:entry.size
+                                                   encoding:NSUTF8StringEncoding];
+            if (src == nil) {
+                log_text(m, "metal: helper shader '%s' invalid UTF-8", entry.name);
+                continue;
+            }
+            NSError *err = nil;
+            id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:opts error:&err];
+            if (lib == nil) {
+                log_text(m, "metal: helper shader '%s' MSL compile failed: %s", entry.name,
+                         err != nil ? err.localizedDescription.UTF8String : "unknown error");
+                continue;
+            }
+            id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+            if (fn == nil) {
+                NSArray<NSString *> *names = lib.functionNames;
+                if (names.count > 0u)
+                    fn = [lib newFunctionWithName:names[0]];
+            }
+            if (fn == nil) {
+                log_text(m, "metal: helper shader '%s' entry point not found", entry.name);
+                continue;
+            }
+            MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
+            cpd.computeFunction = fn;
+            if (m->binary_archive != nil) {
+                if (@available(macOS 11.0, *)) {
+                    cpd.binaryArchives = @[ m->binary_archive ];
+                    [m->binary_archive addComputePipelineFunctionsWithDescriptor:cpd error:nil];
+                }
+            }
+            err = nil;
+            id<MTLComputePipelineState> cpso = [m->device newComputePipelineStateWithDescriptor:cpd
+                                                                                        options:MTLPipelineOptionNone
+                                                                                     reflection:nil
+                                                                                          error:&err];
+            if (cpso == nil) {
+                log_text(m, "metal: helper shader '%s' compute PSO failed: %s", entry.name,
+                         err != nil ? err.localizedDescription.UTF8String : "unknown error");
+                continue;
+            }
+            m->helper_pipelines.push_back(s_metal_helper_pipeline{ entry.name, cpso });
+        }
+    }
+    log_text(m, "metal: precompiled %zu/%zu helper compute pipelines",
+             m->helper_pipelines.size(), k_helper_msl_count);
+}
+#endif
+
+__attribute__((unused)) id<MTLComputePipelineState> find_helper_pipeline(const s_metal_state *m, const char *name)
+{
+    if (m == 0 || name == 0)
+        return nil;
+    for (const s_metal_helper_pipeline &hp : m->helper_pipelines) {
+        if (hp.name != 0 && strcmp(hp.name, name) == 0)
+            return hp.pso;
+    }
+    return nil;
 }
 
 void fill_stencil_descriptor(MTLStencilDescriptor *sd, const s_gpu_stencil_face &face)
@@ -1733,11 +1898,27 @@ uint32_t layout_stages_for_binding(const s_metal_bind_layout *layout, uint32_t b
     return k_gpu_stage_all;
 }
 
-void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_metal_bind_group *bg,
-                             uint32_t offset_count, const uint32_t *offsets)
+bool find_binding_remap(const std::vector<s_metal_binding_entry> &table, uint32_t set, uint32_t binding,
+                        uint8_t kind, uint32_t *out_metal_index)
+{
+    for (const s_metal_binding_entry &e : table) {
+        if (e.set == set && e.binding == binding && e.kind == kind) {
+            if (out_metal_index != 0)
+                *out_metal_index = e.metal_index;
+            return true;
+        }
+    }
+    return false;
+}
+
+void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeline *pipeline, uint32_t set,
+                             const s_metal_bind_group *bg, uint32_t offset_count, const uint32_t *offsets)
 {
     if (enc == nil || bg == 0)
         return;
+    const bool use_vs_remap = pipeline != 0 && pipeline->has_vs_bindings;
+    const bool use_fs_remap = pipeline != 0 && pipeline->has_fs_bindings;
+
     uint32_t dyn_idx = 0u;
     for (const s_metal_bound_buffer &b : bg->buffers) {
         NSUInteger off = b.offset;
@@ -1746,42 +1927,75 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_metal_bind
                 off += offsets[dyn_idx];
             dyn_idx++;
         }
-        if (b.binding >= 31u)
-            continue;
         const uint32_t stages = layout_stages_for_binding(bg->layout, b.binding, b.type);
-        if ((stages & k_gpu_stage_vertex) != 0u)
+        if (use_vs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->vs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
+                [enc setVertexBuffer:b.buffer offset:off atIndex:slot];
+        } else if (b.binding < 31u && (stages & k_gpu_stage_vertex) != 0u) {
             [enc setVertexBuffer:b.buffer offset:off atIndex:b.binding];
-        if ((stages & k_gpu_stage_fragment) != 0u)
+        }
+
+        if (use_fs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->fs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
+                [enc setFragmentBuffer:b.buffer offset:off atIndex:slot];
+        } else if (b.binding < 31u && (stages & k_gpu_stage_fragment) != 0u) {
             [enc setFragmentBuffer:b.buffer offset:off atIndex:b.binding];
+        }
     }
     for (const s_metal_bound_image &im : bg->images) {
-        if (im.binding >= 128u)
-            continue;
         const uint32_t stages = layout_stages_for_binding(bg->layout, im.binding, im.type);
-        if ((stages & k_gpu_stage_vertex) != 0u)
+        if (use_vs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->vs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
+                slot < 128u)
+                [enc setVertexTexture:im.texture atIndex:slot];
+        } else if (im.binding < 128u && (stages & k_gpu_stage_vertex) != 0u) {
             [enc setVertexTexture:im.texture atIndex:im.binding];
-        if ((stages & k_gpu_stage_fragment) != 0u)
+        }
+
+        if (use_fs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->fs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
+                slot < 128u)
+                [enc setFragmentTexture:im.texture atIndex:slot];
+        } else if (im.binding < 128u && (stages & k_gpu_stage_fragment) != 0u) {
             [enc setFragmentTexture:im.texture atIndex:im.binding];
+        }
     }
     for (const s_metal_bound_sampler &sp : bg->samplers) {
-        uint32_t slot = sp.binding;
-        if (bg->layout != 0 && bg->layout->is_xenos_textures && slot >= XE_BINDING_SAMPLER)
-            slot -= XE_BINDING_SAMPLER;
-        if (slot >= 16u)
-            continue;
+        uint32_t fallback_slot = sp.binding;
+        if (bg->layout != 0 && bg->layout->is_xenos_textures && fallback_slot >= XE_BINDING_SAMPLER)
+            fallback_slot -= XE_BINDING_SAMPLER;
         const uint32_t stages = layout_stages_for_binding(bg->layout, sp.binding, k_gpu_binding_sampler);
-        if ((stages & k_gpu_stage_vertex) != 0u)
-            [enc setVertexSamplerState:sp.sampler atIndex:slot];
-        if ((stages & k_gpu_stage_fragment) != 0u)
-            [enc setFragmentSamplerState:sp.sampler atIndex:slot];
+
+        if (use_vs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->vs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
+                slot < 16u)
+                [enc setVertexSamplerState:sp.sampler atIndex:slot];
+        } else if (fallback_slot < 16u && (stages & k_gpu_stage_vertex) != 0u) {
+            [enc setVertexSamplerState:sp.sampler atIndex:fallback_slot];
+        }
+
+        if (use_fs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->fs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
+                slot < 16u)
+                [enc setFragmentSamplerState:sp.sampler atIndex:slot];
+        } else if (fallback_slot < 16u && (stages & k_gpu_stage_fragment) != 0u) {
+            [enc setFragmentSamplerState:sp.sampler atIndex:fallback_slot];
+        }
     }
 }
 
-void apply_bind_group_compute(id<MTLComputeCommandEncoder> enc, const s_metal_bind_group *bg,
-                              uint32_t offset_count, const uint32_t *offsets)
+void apply_bind_group_compute(id<MTLComputeCommandEncoder> enc, const s_gpu_pipeline *pipeline, uint32_t set,
+                              const s_metal_bind_group *bg, uint32_t offset_count, const uint32_t *offsets)
 {
     if (enc == nil || bg == 0)
         return;
+    const bool use_cs_remap = pipeline != 0 && pipeline->has_cs_bindings;
     uint32_t dyn_idx = 0u;
     for (const s_metal_bound_buffer &b : bg->buffers) {
         NSUInteger off = b.offset;
@@ -1790,19 +2004,37 @@ void apply_bind_group_compute(id<MTLComputeCommandEncoder> enc, const s_metal_bi
                 off += offsets[dyn_idx];
             dyn_idx++;
         }
-        if (b.binding < 31u)
+        if (use_cs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->cs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
+                [enc setBuffer:b.buffer offset:off atIndex:slot];
+        } else if (b.binding < 31u) {
             [enc setBuffer:b.buffer offset:off atIndex:b.binding];
+        }
     }
     for (const s_metal_bound_image &im : bg->images) {
-        if (im.binding < 128u)
+        if (use_cs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->cs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
+                slot < 128u)
+                [enc setTexture:im.texture atIndex:slot];
+        } else if (im.binding < 128u) {
             [enc setTexture:im.texture atIndex:im.binding];
+        }
     }
     for (const s_metal_bound_sampler &sp : bg->samplers) {
-        uint32_t slot = sp.binding;
-        if (bg->layout != 0 && bg->layout->is_xenos_textures && slot >= XE_BINDING_SAMPLER)
-            slot -= XE_BINDING_SAMPLER;
-        if (slot < 16u)
-            [enc setSamplerState:sp.sampler atIndex:slot];
+        if (use_cs_remap) {
+            uint32_t slot = 0u;
+            if (find_binding_remap(pipeline->cs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
+                slot < 16u)
+                [enc setSamplerState:sp.sampler atIndex:slot];
+        } else {
+            uint32_t slot = sp.binding;
+            if (bg->layout != 0 && bg->layout->is_xenos_textures && slot >= XE_BINDING_SAMPLER)
+                slot -= XE_BINDING_SAMPLER;
+            if (slot < 16u)
+                [enc setSamplerState:sp.sampler atIndex:slot];
+        }
     }
 }
 
@@ -1869,8 +2101,8 @@ void flush_render_bindings(s_metal_state *m)
     }
     for (uint32_t set = 0u; set < 4u; set++) {
         if (m->bound_groups[set] != 0) {
-            apply_bind_group_render(m->render_enc, m->bound_groups[set], m->bound_dynamic_offset_counts[set],
-                                    m->bound_dynamic_offsets[set]);
+            apply_bind_group_render(m->render_enc, m->bound_graphics_pipeline, set, m->bound_groups[set],
+                                    m->bound_dynamic_offset_counts[set], m->bound_dynamic_offsets[set]);
         }
     }
     for (uint32_t b = 0u; b < 16u; b++) {
@@ -1893,8 +2125,8 @@ void flush_compute_bindings(s_metal_state *m)
         [m->compute_enc setComputePipelineState:m->bound_compute_pipeline->compute_pso];
     for (uint32_t set = 0u; set < 4u; set++) {
         if (m->bound_groups[set] != 0) {
-            apply_bind_group_compute(m->compute_enc, m->bound_groups[set], m->bound_dynamic_offset_counts[set],
-                                     m->bound_dynamic_offsets[set]);
+            apply_bind_group_compute(m->compute_enc, m->bound_compute_pipeline, set, m->bound_groups[set],
+                                     m->bound_dynamic_offset_counts[set], m->bound_dynamic_offsets[set]);
         }
     }
     apply_xenos_memory_compute(m);
@@ -2113,25 +2345,31 @@ int op_xenos_layout(s_gpu_backend *gpu, struct s_shader_pack *pack, struct s_gpu
     return 1;
 }
 
-s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const struct s_gpu_shader_stage *stages,
-                                                   uint32_t stage_count, gpu_pipeline_layout layout,
-                                                   const struct s_gpu_graphics_state *state,
-                                                   uint32_t patch_control_points)
+s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct s_gpu_shader_stage *stages,
+                                                  uint32_t stage_count, gpu_pipeline_layout layout,
+                                                  const struct s_gpu_graphics_state *state,
+                                                  uint32_t patch_control_points, bool alpha_test_enable)
 {
     (void)patch_control_points;
-    s_metal_state *m = mtl(gpu);
     if (m == 0 || m->device == nil || stages == 0 || stage_count == 0u || state == 0)
         return 0;
 
     @autoreleasepool {
         id<MTLFunction> vs_fn = nil;
         id<MTLFunction> fs_fn = nil;
+        s_metal_shader *vs_sh = 0;
+        s_metal_shader *fs_sh = 0;
         for (uint32_t i = 0u; i < stage_count; i++) {
             s_metal_shader *sh = (s_metal_shader *)stages[i].module;
-            if (stages[i].stage == k_gpu_stage_vertex)
+            if (stages[i].stage == k_gpu_stage_vertex) {
+                vs_sh = sh;
                 vs_fn = resolve_shader_function(m, sh, stages[i].entry);
-            else if (stages[i].stage == k_gpu_stage_fragment)
-                fs_fn = resolve_shader_function(m, sh, stages[i].entry);
+            } else if (stages[i].stage == k_gpu_stage_fragment) {
+                fs_sh = sh;
+                fs_fn = resolve_shader_function_impl(m, sh, stages[i].entry, true, alpha_test_enable);
+                if (sh != 0 && fs_fn == nil)
+                    return 0;
+            }
         }
         if (vs_fn == nil) {
             log_text(m, "metal: graphics_pipeline_create_stages missing vertex function");
@@ -2199,9 +2437,27 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const str
         pipe->depth_stencil_state = dss;
         pipe->state = *state;
         pipe->layout = (s_metal_pipeline_layout *)layout;
+        if (vs_sh != 0 && !vs_sh->bindings.empty()) {
+            pipe->has_vs_bindings = true;
+            pipe->vs_bindings = vs_sh->bindings;
+        }
+        if (fs_sh != 0 && !fs_sh->bindings.empty()) {
+            pipe->has_fs_bindings = true;
+            pipe->fs_bindings = fs_sh->bindings;
+        }
         m->pipelines_created++;
         return pipe;
     }
+}
+
+s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const struct s_gpu_shader_stage *stages,
+                                                   uint32_t stage_count, gpu_pipeline_layout layout,
+                                                   const struct s_gpu_graphics_state *state,
+                                                   uint32_t patch_control_points)
+{
+    const bool alpha_test_enable = (state != 0 && state->fragcoord_offset[0] != 0);
+    return create_graphics_pipeline_internal(mtl(gpu), stages, stage_count, layout, state, patch_control_points,
+                                             alpha_test_enable);
 }
 
 gpu_pipeline_handle create_compute_handle_internal(s_metal_state *m, gpu_shader module, const char *entry,
@@ -2250,6 +2506,10 @@ gpu_pipeline_handle create_compute_handle_internal(s_metal_state *m, gpu_shader 
         h->tg_x = tg_x > 0u ? tg_x : default_x;
         h->tg_y = tg_y > 0u ? tg_y : 1u;
         h->tg_z = tg_z > 0u ? tg_z : 1u;
+        if (sh != 0 && !sh->bindings.empty()) {
+            h->has_cs_bindings = true;
+            h->cs_bindings = sh->bindings;
+        }
         return (gpu_pipeline_handle)h;
     }
 }
@@ -2280,6 +2540,8 @@ s_gpu_pipeline *op_pipeline_adopt(s_gpu_backend *gpu, gpu_pipeline_handle handle
     pipe->tg_y = h->tg_y;
     pipe->tg_z = h->tg_z;
     pipe->vertex_streams = h->vertex_streams;
+    pipe->has_cs_bindings = h->has_cs_bindings;
+    pipe->cs_bindings = std::move(h->cs_bindings);
     delete h;
     m->pipelines_created++;
     return pipe;
@@ -3183,16 +3445,21 @@ void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, co
         return;
 
     if (pipeline->is_compute) {
-        if (m->bound_compute_pipeline == pipeline && m->encoder_kind == k_encoder_compute) {
+        const bool same_pipe = (m->bound_compute_pipeline == pipeline);
+        if (same_pipe && m->encoder_kind == k_encoder_compute && !m->compute_bindings_dirty) {
             m->stats.pipelines_skipped++;
             return;
         }
+        const s_gpu_pipeline *prev_pipe = m->bound_compute_pipeline;
         m->bound_compute_pipeline = pipeline;
         m->stats.pipelines++;
-        if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil && pipeline->compute_pso != nil)
+        if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil && pipeline->compute_pso != nil) {
             [m->compute_enc setComputePipelineState:pipeline->compute_pso];
-        else
+            if (!same_pipe && (pipeline->has_cs_bindings || (prev_pipe != 0 && prev_pipe->has_cs_bindings)))
+                m->compute_bindings_dirty = true;
+        } else {
             m->compute_bindings_dirty = true;
+        }
         return;
     }
 
@@ -3205,6 +3472,7 @@ void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, co
         return;
     }
 
+    const s_gpu_pipeline *prev_pipe = m->bound_graphics_pipeline;
     m->bound_graphics_pipeline = pipeline;
     if (state != 0) {
         m->bound_graphics_state = *state;
@@ -3222,6 +3490,10 @@ void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, co
             id<MTLDepthStencilState> ds =
                 state != 0 ? get_depth_stencil_state(m, eff) : pipeline->depth_stencil_state;
             apply_render_graphics_state(m, eff, ds);
+            if (!same_pipe && (pipeline->has_vs_bindings || pipeline->has_fs_bindings ||
+                               (prev_pipe != 0 && (prev_pipe->has_vs_bindings || prev_pipe->has_fs_bindings)))) {
+                m->render_bindings_dirty = true;
+            }
         }
     } else {
         m->render_bindings_dirty = true;
@@ -3237,14 +3509,18 @@ void op_cmd_bind_group(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, uint3
 
     s_metal_bind_group *bg = (s_metal_bind_group *)group;
     const uint32_t clamped_count = offset_count <= GPU_MAX_DYNAMIC_OFFSETS ? offset_count : GPU_MAX_DYNAMIC_OFFSETS;
+    const bool is_compute = (pipeline != 0) ? pipeline->is_compute : (m->encoder_kind == k_encoder_compute);
+    const s_gpu_pipeline *bound_pipe = is_compute ? m->bound_compute_pipeline : m->bound_graphics_pipeline;
+    const s_gpu_pipeline *eff_pipe = pipeline != 0 ? pipeline : bound_pipe;
+
     bool same = (m->bound_groups[set] == bg && m->bound_dynamic_offset_counts[set] == clamped_count);
     if (same && clamped_count > 0u && offsets != 0)
         same = (memcmp(m->bound_dynamic_offsets[set], offsets, clamped_count * sizeof(uint32_t)) == 0);
 
-    const bool is_compute = pipeline != 0 && pipeline->is_compute;
     const bool active_enc = is_compute ? (m->encoder_kind == k_encoder_compute && m->compute_enc != nil)
                                        : (m->encoder_kind == k_encoder_render && m->render_enc != nil);
-    if (same && active_enc && !(is_compute ? m->compute_bindings_dirty : m->render_bindings_dirty)) {
+    if (same && active_enc && (pipeline == 0 || pipeline == bound_pipe) &&
+        !(is_compute ? m->compute_bindings_dirty : m->render_bindings_dirty)) {
         m->stats.sets_skipped++;
         return;
     }
@@ -3257,12 +3533,12 @@ void op_cmd_bind_group(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, uint3
 
     if (is_compute) {
         if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil)
-            apply_bind_group_compute(m->compute_enc, bg, clamped_count, offsets);
+            apply_bind_group_compute(m->compute_enc, eff_pipe, set, bg, clamped_count, offsets);
         else
             m->compute_bindings_dirty = true;
     } else {
         if (m->encoder_kind == k_encoder_render && m->render_enc != nil)
-            apply_bind_group_render(m->render_enc, bg, clamped_count, offsets);
+            apply_bind_group_render(m->render_enc, eff_pipe, set, bg, clamped_count, offsets);
         else
             m->render_bindings_dirty = true;
     }
@@ -4170,6 +4446,10 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
 
         populate_caps(&self->base.caps, dev, info);
 
+#if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
+        compile_helper_pipelines(m);
+#endif
+
         if (info != 0 && (info->window_system & METAL_CREATE_INFO_LAYER_FLAG) != 0u) {
             const struct s_metal_gpu_backend_create_info *minfo =
                 (const struct s_metal_gpu_backend_create_info *)info;
@@ -4305,8 +4585,21 @@ void metal_shader_destroy(s_gpu_backend *gpu, gpu_shader shader)
     s_metal_shader *sh = (s_metal_shader *)shader;
     sh->default_function = nil;
     sh->functions.clear();
+    sh->bindings.clear();
     sh->library = nil;
     delete sh;
+}
+
+void metal_shader_set_bindings(gpu_shader shader, const struct s_metal_binding_entry *entries, uint32_t count)
+{
+    if (shader == GPU_NULL_HANDLE)
+        return;
+    s_metal_shader *sh = (s_metal_shader *)shader;
+    if (entries == 0 || count == 0u) {
+        sh->bindings.clear();
+        return;
+    }
+    sh->bindings.assign(entries, entries + count);
 }
 
 gpu_bind_layout metal_bind_layout_create(s_gpu_backend *gpu, const struct s_metal_bind_layout_entry *entries,
@@ -4367,6 +4660,25 @@ s_gpu_pipeline *metal_compute_pipeline_create(s_gpu_backend *gpu, gpu_shader mod
     if (h == GPU_NULL_HANDLE)
         return 0;
     return op_pipeline_adopt(gpu, h, layout, k_gpu_bind_compute);
+}
+
+s_gpu_pipeline *metal_graphics_pipeline_create(s_gpu_backend *gpu, const struct s_gpu_shader_stage *stages,
+                                               uint32_t stage_count, gpu_pipeline_layout layout,
+                                               const struct s_gpu_graphics_state *state,
+                                               uint32_t patch_control_points, uint32_t alpha_test_enable)
+{
+    return create_graphics_pipeline_internal(mtl(gpu), stages, stage_count, layout, state, patch_control_points,
+                                             alpha_test_enable != 0u);
+}
+
+uint32_t metal_backend_helper_pipeline_count(const s_gpu_backend *gpu)
+{
+    if (gpu == 0)
+        return 0u;
+    const s_metal_state *m = mtl(gpu);
+    if (m == 0)
+        return 0u;
+    return (uint32_t)m->helper_pipelines.size();
 }
 
 } // extern "C"
