@@ -69,8 +69,24 @@ struct s_metal_bind_layout_entry {
     uint32_t count;  /* array element count (0 or 1 = 1) */
 };
 
+/* Per-shader binding remap table entry: maps Vulkan (set, binding) to spirv-cross's
+ * compacted MSL [[buffer(N)]], [[texture(N)]], or [[sampler(N)]] slot index. */
+enum e_metal_binding_kind {
+    k_metal_binding_buffer = 0,
+    k_metal_binding_texture = 1,
+    k_metal_binding_sampler = 2,
+};
+
+struct s_metal_binding_entry {
+    uint8_t set;
+    uint16_t binding;
+    uint8_t kind; /* e_metal_binding_kind */
+    uint16_t metal_index;
+};
+
 gpu_shader metal_shader_create_msl(s_gpu_backend *gpu, const void *source, size_t size, const char *entry_point);
 void metal_shader_destroy(s_gpu_backend *gpu, gpu_shader shader);
+void metal_shader_set_bindings(gpu_shader shader, const struct s_metal_binding_entry *entries, uint32_t count);
 
 gpu_bind_layout metal_bind_layout_create(s_gpu_backend *gpu, const struct s_metal_bind_layout_entry *entries,
                                          uint32_t entry_count);
@@ -83,6 +99,16 @@ void metal_pipeline_layout_destroy(s_gpu_backend *gpu, gpu_pipeline_layout layou
 s_gpu_pipeline *metal_compute_pipeline_create(s_gpu_backend *gpu, gpu_shader module, const char *entry,
                                               gpu_pipeline_layout layout, uint32_t tg_x, uint32_t tg_y,
                                               uint32_t tg_z);
+
+/* Creates a graphics pipeline with an explicit [[function_constant(0)]] (alpha_test_enable)
+ * specialization flag for the fragment stage (0 = false, nonzero = true). */
+s_gpu_pipeline *metal_graphics_pipeline_create(s_gpu_backend *gpu, const struct s_gpu_shader_stage *stages,
+                                               uint32_t stage_count, gpu_pipeline_layout layout,
+                                               const struct s_gpu_graphics_state *state,
+                                               uint32_t patch_control_points, uint32_t alpha_test_enable);
+
+/* Returns the number of precompiled helper compute pipelines cached on the Metal backend. */
+uint32_t metal_backend_helper_pipeline_count(const s_gpu_backend *gpu);
 
 #ifdef __cplusplus
 }
