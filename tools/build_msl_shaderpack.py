@@ -81,7 +81,7 @@ TEX_DIM_MAP = {
     "stacked": (3, 96),
 }
 
-SIG_RE = re.compile(r"^(vertex|fragment|kernel)\s+\S+\s+main0\((.*)\)", re.MULTILINE)
+SIG_RE = re.compile(r"^(?:\[\[[^\]]+\]\]\s+)*(vertex|fragment|kernel)\s+\S+\s+main0\((.*)\)", re.MULTILINE)
 BUF_RE = re.compile(r"(\w+)\s*[*&]\s*(\w+)\s*\[\[buffer\((\d+)\)\]\]")
 TEX_RE = re.compile(r"\S+\s+tf(\d+)_(2d|3d|cube|stacked)\s*\[\[texture\((\d+)\)\]\]")
 SAMP_RE = re.compile(r"sampler\s+tf(\d+)_sampler(\d+)\s*\[\[sampler\((\d+)\)\]\]")
