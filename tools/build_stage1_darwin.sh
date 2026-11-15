@@ -27,11 +27,16 @@ MACOS_ROOT="${HALO3_MACOS_ROOT:-/Users/ibm/projects/halo3/halo-3-macos}"
 RELOADED_ROOT="${HALO3_RELOADED_ROOT:-/Users/ibm/projects/halo3/halo-3-reloaded}"
 BUILD_ROOT="${HALO3_BUILD_ROOT:-$MACOS_ROOT/build}"
 OBJ_ROOT="$BUILD_ROOT/stage1-darwin"
+GENERATED_DIR="$BUILD_ROOT/generated"
+HELPERS_H="$GENERATED_DIR/helpers_msl.h"
 OUT_BIN="$BUILD_ROOT/halo3"
 RETAIL_PE="${HALO3_RETAIL_PE:-$MACOS_ROOT/local/reference/default.pe}"
 LLVM_OBJCOPY="${LLVM_OBJCOPY:-/opt/local/libexec/llvm-22/bin/llvm-objcopy}"
 WRAPPER="$REPO_ROOT/tools/ms-macho-compile.sh"
 STUBGEN_PY="$REPO_ROOT/tools/stubgen_macho64.py"
+PATCH_VULKAN_PY="$REPO_ROOT/tools/patch_vulkan_device_darwin.py"
+VULKAN_RELOADED_SRC="$RELOADED_ROOT/port/sdk/d3d/vulkan_device.cpp"
+VULKAN_DARWIN_CPP="$GENERATED_DIR/vulkan_device_darwin.cpp"
 JOBS="${HALO3_JOBS:-16}"
 COMPILE_ONLY=0
 DO_CLEAN=0
@@ -280,6 +285,7 @@ run_compile_worker() {
             clang++ "${DARWIN_COMMON_FLAGS[@]}" \
                 -std=c++17 \
                 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+                "-I$GENERATED_DIR" \
                 "-I$REPO_ROOT/port/sdk/d3d" \
                 "-I$RELOADED_ROOT/port/sdk/d3d" \
                 "-I$REPO_ROOT/port/shaders" \
@@ -297,6 +303,8 @@ run_compile_worker() {
                 -fobjc-arc \
                 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
                 -Wall -Wextra -Wno-unused-parameter \
+                -DHALO3_HAS_HELPERS_MSL=1 \
+                "-I$GENERATED_DIR" \
                 "-I$REPO_ROOT/port/sdk/d3d" \
                 "-I$RELOADED_ROOT/port/sdk/d3d" \
                 "-I$REPO_ROOT/port/shaders" \
@@ -368,6 +376,33 @@ fi
 
 mkdir -p "$OBJ_ROOT"/{obj,redef,link}
 
+if [[ ! -f "$HELPERS_H" ]]; then
+    echo "=== stage1-darwin: generating $HELPERS_H via gen_helpers_msl.sh ==="
+    OUT_HEADER="$HELPERS_H" HALO3_RELOADED_ROOT="$RELOADED_ROOT" bash "$REPO_ROOT/tools/gen_helpers_msl.sh"
+fi
+
+METAL_OBJ="$OBJ_ROOT/obj/gpu/port/sdk/d3d/metal_backend.o"
+METAL_DEP="$OBJ_ROOT/obj/gpu/port/sdk/d3d/metal_backend.d"
+if [[ -f "$METAL_OBJ" ]] && { [[ ! -f "$METAL_DEP" ]] || ! grep -q "helpers_msl\.h" "$METAL_DEP"; }; then
+    rm -f "$METAL_OBJ"
+fi
+
+PATCHED_VULKAN_SRC=""
+if [[ -f "$PATCH_VULKAN_PY" ]]; then
+    if [[ ! -f "$VULKAN_DARWIN_CPP" || "$PATCH_VULKAN_PY" -nt "$VULKAN_DARWIN_CPP" || "$VULKAN_RELOADED_SRC" -nt "$VULKAN_DARWIN_CPP" ]]; then
+        echo "=== stage1-darwin: generating $VULKAN_DARWIN_CPP via patch_vulkan_device_darwin.py ==="
+        mkdir -p "$GENERATED_DIR"
+        if grep -q -- '--input' "$PATCH_VULKAN_PY" && grep -q -- '--output' "$PATCH_VULKAN_PY"; then
+            python3 "$PATCH_VULKAN_PY" --input "$VULKAN_RELOADED_SRC" --output "$VULKAN_DARWIN_CPP"
+        else
+            HALO3_RELOADED_ROOT="$RELOADED_ROOT" HALO3_BUILD_ROOT="$BUILD_ROOT" python3 "$PATCH_VULKAN_PY"
+        fi
+    fi
+    if [[ -f "$VULKAN_DARWIN_CPP" ]]; then
+        PATCHED_VULKAN_SRC="$VULKAN_DARWIN_CPP"
+    fi
+fi
+
 # Build stamp so changes to this driver, wrapper, or cross-unit-inline.txt trigger incremental rebuilds
 STAMP="$OBJ_ROOT/build_flags.stamp"
 CROSS_INLINE="$RELOADED_ROOT/port/build/cross-unit-inline.txt"
@@ -395,13 +430,13 @@ REDEF_MANIFEST="$OBJ_ROOT/redef_manifest.tsv"
 RAW_HOST_OBJECTS="$OBJ_ROOT/host_objects.txt"
 REDEF_GAME_SDK_OBJECTS="$OBJ_ROOT/redef_objects.txt"
 
-python3 - "$REPO_ROOT" "$RELOADED_ROOT" "$OBJ_ROOT" "$MANIFEST" "$REDEF_MANIFEST" "$RAW_HOST_OBJECTS" "$REDEF_GAME_SDK_OBJECTS" << 'PY'
+python3 - "$REPO_ROOT" "$RELOADED_ROOT" "$OBJ_ROOT" "$MANIFEST" "$REDEF_MANIFEST" "$RAW_HOST_OBJECTS" "$REDEF_GAME_SDK_OBJECTS" "$PATCHED_VULKAN_SRC" << 'PY'
 import glob
 import os
 import re
 import sys
 
-repo_root, reloaded_root, obj_root, manifest_path, redef_manifest_path, host_objs_path, redef_objs_path = sys.argv[1:8]
+repo_root, reloaded_root, obj_root, manifest_path, redef_manifest_path, host_objs_path, redef_objs_path, patched_vulkan_src = sys.argv[1:9]
 
 def read_replaced_units(path):
     replaced = set()
@@ -503,6 +538,9 @@ for base_root in (reloaded_root, repo_root):
             if darwin_replaces_gpu_backend and rel == "port/sdk/d3d/gpu_backend.cpp" and base_root == reloaded_root:
                 continue
             gpu_seen[rel] = src
+
+if patched_vulkan_src and os.path.isfile(patched_vulkan_src):
+    gpu_seen["port/sdk/d3d/vulkan_device.cpp"] = patched_vulkan_src
 
 for rel in sorted(gpu_seen):
     src = gpu_seen[rel]
@@ -746,6 +784,7 @@ LINK_FLAGS=(
 
 LINK_LIBS=(
     -lpthread
+    -lz
     -L/opt/local/lib
     -Wl,-rpath,/opt/local/lib
     -lSDL3
