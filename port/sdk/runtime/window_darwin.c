@@ -4,6 +4,7 @@
 #include "port_config.h"
 #include "port_runtime.h"
 #include "sdl3_window_darwin.h"
+#include "../d3d/metal_backend.h"
 #include "../input/port_input.h"
 
 #include <pthread.h>
@@ -35,7 +36,8 @@ static int window_disabled_by_env(void)
 
 int port_window_system(void)
 {
-    return PORT_WINDOW_SYSTEM_NONE;
+    port_sdl3_window *win = __atomic_load_n(&g_win, __ATOMIC_ACQUIRE);
+    return win != 0 ? (int)k_gpu_window_system_cocoa : PORT_WINDOW_SYSTEM_NONE;
 }
 
 int port_window_open(const char *title, unsigned int width, unsigned int height)
