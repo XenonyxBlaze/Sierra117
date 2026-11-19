@@ -48,6 +48,7 @@ struct s_gpu_image {
     id<MTLTexture> texture;
     id<MTLTexture> view;
     id<MTLTexture> sampled_view;
+    id<MTLTexture> stencil_view;
     id<MTLTexture> array_view;
     id<MTLTexture> swizzled_view;
     uint32_t swizzled_swizzle;
@@ -907,6 +908,7 @@ void destroy_frame_retired(s_metal_frame &f)
         if (img != 0) {
             img->swizzled_view = nil;
             img->array_view = nil;
+            img->stencil_view = nil;
             img->sampled_view = nil;
             img->view = nil;
             img->texture = nil;
@@ -983,6 +985,7 @@ void op_destroy(s_gpu_backend *gpu)
             if (m->swapchain_image != 0) {
                 m->swapchain_image->swizzled_view = nil;
                 m->swapchain_image->array_view = nil;
+                m->swapchain_image->stencil_view = nil;
                 m->swapchain_image->sampled_view = nil;
                 m->swapchain_image->view = nil;
                 m->swapchain_image->texture = nil;
@@ -1484,6 +1487,7 @@ void op_image_destroy(s_gpu_backend *gpu, s_gpu_image *image)
         return;
     image->swizzled_view = nil;
     image->array_view = nil;
+    image->stencil_view = nil;
     image->sampled_view = nil;
     image->view = nil;
     image->texture = nil;
@@ -1809,7 +1813,7 @@ void compile_helper_pipelines(s_metal_state *m)
 }
 #endif
 
-__attribute__((unused)) id<MTLComputePipelineState> find_helper_pipeline(const s_metal_state *m, const char *name)
+id<MTLComputePipelineState> find_helper_pipeline(const s_metal_state *m, const char *name)
 {
     if (m == 0 || name == 0)
         return nil;
@@ -2889,6 +2893,7 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
             if (m->swapchain_image != 0) {
                 m->swapchain_image->swizzled_view = nil;
                 m->swapchain_image->array_view = nil;
+                m->swapchain_image->stencil_view = nil;
                 m->swapchain_image->sampled_view = nil;
                 m->swapchain_image->view = nil;
                 m->swapchain_image->texture = nil;
@@ -3803,69 +3808,226 @@ void op_cmd_checkpoint(s_gpu_backend *gpu, const void *marker)
     (void)marker;
 }
 
-// ---- compute helper passes (TODO(phase3)) ----
+// ---- compute helper passes ----
+
+id<MTLTexture> helper_source_texture(const s_gpu_image *img)
+{
+    if (img == 0)
+        return nil;
+    if (img->sampled_view != nil)
+        return img->sampled_view;
+    if (img->view != nil)
+        return img->view;
+    return img->texture;
+}
+
+id<MTLTexture> helper_dest_texture(const s_gpu_image *img)
+{
+    if (img == 0 || img->texture == nil)
+        return nil;
+    if ((img->texture.usage & MTLTextureUsageShaderWrite) == 0)
+        return nil;
+    return img->texture;
+}
+
+id<MTLTexture> image_stencil_view(const s_metal_state *m, s_gpu_image *img)
+{
+    if (m == 0 || img == 0 || img->texture == nil)
+        return nil;
+    if (img->stencil_view != nil)
+        return img->stencil_view;
+    MTLPixelFormat stencil_fmt = MTLPixelFormatInvalid;
+    if (img->pixel_format == MTLPixelFormatDepth24Unorm_Stencil8)
+        stencil_fmt = MTLPixelFormatX24_Stencil8;
+    else if (img->pixel_format == MTLPixelFormatDepth32Float_Stencil8)
+        stencil_fmt = MTLPixelFormatX32_Stencil8;
+    else
+        return nil;
+    if ((img->texture.usage & MTLTextureUsagePixelFormatView) == 0 ||
+        (img->texture.usage & MTLTextureUsageShaderRead) == 0)
+        return nil;
+    img->stencil_view = [img->texture newTextureViewWithPixelFormat:stencil_fmt];
+    return img->stencil_view;
+}
+
+bool dispatch_helper_pass(s_metal_state *m, const char *pipeline_name, const char *caller, id<MTLTexture> tex0,
+                          id<MTLTexture> tex1, id<MTLTexture> tex2, id<MTLBuffer> buf0, uint32_t buf0_offset,
+                          uint32_t width, uint32_t height, uint32_t tg_w, uint32_t tg_h,
+                          uint32_t pixels_per_thread_x)
+{
+    if (m == 0 || pipeline_name == 0 || tex0 == nil || tex1 == nil || width == 0u || height == 0u || tg_w == 0u ||
+        tg_h == 0u || pixels_per_thread_x == 0u)
+        return false;
+
+    id<MTLComputePipelineState> pso = find_helper_pipeline(m, pipeline_name);
+    if (pso == nil) {
+        log_text(m, "metal: %s helper pipeline '%s' unavailable", caller, pipeline_name);
+        return false;
+    }
+
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = ensure_compute_encoder(m, caller);
+        if (enc == nil)
+            return false;
+
+        [enc setComputePipelineState:pso];
+        [enc setTexture:tex0 atIndex:0];
+        [enc setTexture:tex1 atIndex:1];
+        if (tex2 != nil)
+            [enc setTexture:tex2 atIndex:2];
+        if (buf0 != nil)
+            [enc setBuffer:buf0 offset:buf0_offset atIndex:0];
+
+        const uint32_t cover_x = tg_w * pixels_per_thread_x;
+        const uint32_t groups_x = (width + cover_x - 1u) / cover_x;
+        const uint32_t groups_y = (height + tg_h - 1u) / tg_h;
+        [enc dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, 1u)
+            threadsPerThreadgroup:MTLSizeMake(tg_w, tg_h, 1u)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+
+        m->bound_compute_pipeline = 0;
+        m->compute_bindings_dirty = true;
+        return true;
+    }
+}
 
 void op_cmd_reinterpret_7e3(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)source;
-    (void)destination;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || source == 0 || destination == 0)
+        return;
+    id<MTLTexture> src_tex = helper_source_texture(source);
+    id<MTLTexture> dst_tex = helper_dest_texture(destination);
+    if (src_tex == nil || dst_tex == nil) {
+        log_text(m, "metal: cmd_reinterpret_7e3 requires readable source and storage destination");
+        return;
+    }
+    dispatch_helper_pass(m, "edram_7e3", "cmd_reinterpret_7e3", src_tex, dst_tex, nil, nil, 0u,
+                         destination->desc.width, destination->desc.height, 8u, 8u, 1u);
 }
 
 uint32_t op_cmd_convert_pwl(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, uint32_t encode)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)source;
-    (void)destination;
-    (void)encode;
-    return 0u;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || source == 0 || destination == 0)
+        return 0u;
+    id<MTLTexture> src_tex = helper_source_texture(source);
+    id<MTLTexture> dst_tex = helper_dest_texture(destination);
+    if (src_tex == nil || dst_tex == nil) {
+        log_text(m, "metal: cmd_convert_pwl requires readable source and storage destination");
+        return 0u;
+    }
+    const char *pipe_name = encode != 0u ? "pwl_encode" : "pwl_decode";
+    return dispatch_helper_pass(m, pipe_name, "cmd_convert_pwl", src_tex, dst_tex, nil, nil, 0u,
+                                destination->desc.width, destination->desc.height, 16u, 8u, 1u)
+               ? 1u
+               : 0u;
 }
 
 uint32_t op_cmd_downscale_image(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)source;
-    (void)destination;
-    return 0u;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || source == 0 || destination == 0)
+        return 0u;
+    id<MTLTexture> src_tex = helper_source_texture(source);
+    id<MTLTexture> dst_tex = helper_dest_texture(destination);
+    if (src_tex == nil || dst_tex == nil) {
+        log_text(m, "metal: cmd_downscale_image requires readable source and storage destination");
+        return 0u;
+    }
+    if (source->desc.width < destination->desc.width || source->desc.height < destination->desc.height) {
+        log_text(m, "metal: cmd_downscale_image source (%ux%u) smaller than destination (%ux%u)",
+                 source->desc.width, source->desc.height, destination->desc.width, destination->desc.height);
+        return 0u;
+    }
+    return dispatch_helper_pass(m, "resolve_downscale", "cmd_downscale_image", src_tex, dst_tex, nil, nil, 0u,
+                                destination->desc.width, destination->desc.height, 8u, 8u, 1u)
+               ? 1u
+               : 0u;
 }
 
 uint32_t op_cmd_pack_depth_stencil(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                    uint32_t float_depth)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)source;
-    (void)destination;
-    (void)float_depth;
-    return 0u;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || source == 0 || destination == 0)
+        return 0u;
+    if (!format_is_depth_stencil(source->desc.format) || source->sampled_view == nil ||
+        (source->texture.usage & MTLTextureUsageShaderRead) == 0 ||
+        destination->desc.format != k_gpu_format_r8g8b8a8_unorm || destination->desc.swizzle != 0u) {
+        log_text(m, "metal: cmd_pack_depth_stencil needs a sampled depth/stencil image and an R8G8B8A8_UNORM "
+                    "storage image with the identity view");
+        return 0u;
+    }
+    id<MTLTexture> dst_tex = helper_dest_texture(destination);
+    id<MTLTexture> stencil_tex = image_stencil_view(m, source);
+    if (dst_tex == nil || stencil_tex == nil) {
+        log_text(m, "metal: cmd_pack_depth_stencil missing storage destination or stencil view");
+        return 0u;
+    }
+    const char *pipe_name = float_depth != 0u ? "depth_pack_20e4" : "depth_pack_unorm24";
+    return dispatch_helper_pass(m, pipe_name, "cmd_pack_depth_stencil", source->sampled_view, dst_tex, stencil_tex,
+                                nil, 0u, destination->desc.width, destination->desc.height, 8u, 8u, 1u)
+               ? 1u
+               : 0u;
 }
 
 void op_cmd_apply_display_gamma(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, s_gpu_buffer *ramp,
                                 uint32_t ramp_offset)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)source;
-    (void)destination;
-    (void)ramp;
-    (void)ramp_offset;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || source == 0 || destination == 0 || ramp == 0 || ramp->buffer == nil)
+        return;
+    if (destination->desc.format != k_gpu_format_r8g8b8a8_unorm) {
+        log_text(m, "metal: cmd_apply_display_gamma into an image that is not R8G8B8A8_UNORM");
+        return;
+    }
+    if ((uint64_t)ramp_offset + GPU_DISPLAY_GAMMA_RAMP_SIZE > ramp->size) {
+        log_text(m, "metal: cmd_apply_display_gamma ramp offset %u out of bounds (size %u)", ramp_offset, ramp->size);
+        return;
+    }
+    id<MTLTexture> src_tex = helper_source_texture(source);
+    id<MTLTexture> dst_tex = helper_dest_texture(destination);
+    if (src_tex == nil || dst_tex == nil) {
+        log_text(m, "metal: cmd_apply_display_gamma requires readable source and storage destination");
+        return;
+    }
+    dispatch_helper_pass(m, "display_gamma", "cmd_apply_display_gamma", src_tex, dst_tex, nil, ramp->buffer,
+                         ramp_offset, destination->desc.width, destination->desc.height, 32u, 4u, 2u);
 }
 
 uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                  s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)source;
-    (void)destination;
-    (void)parameters;
-    (void)parameters_offset;
-    (void)width;
-    (void)height;
-    return 0u;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || source == 0 || destination == 0 || parameters == 0 || parameters->buffer == nil || width == 0u ||
+        height == 0u)
+        return 0u;
+    const char *pipe_name = 0;
+    if (destination->desc.format == k_gpu_format_r16g16b16a16_sfloat) {
+        pipe_name = "resolve_scale";
+    } else if (destination->desc.format == k_gpu_format_r16g16_sfloat ||
+               destination->desc.format == k_gpu_format_r32g32_sfloat ||
+               destination->desc.format == k_gpu_format_r32g32b32a32_sfloat) {
+        pipe_name = "resolve_scale_any";
+    } else {
+        return 0u;
+    }
+    if ((uint64_t)parameters_offset + GPU_SCALE_IMAGE_PARAMETERS_SIZE > parameters->size) {
+        log_text(m, "metal: cmd_scale_image_rect parameters offset %u out of bounds (size %u)", parameters_offset,
+                 parameters->size);
+        return 0u;
+    }
+    id<MTLTexture> src_tex = helper_source_texture(source);
+    id<MTLTexture> dst_tex = helper_dest_texture(destination);
+    if (src_tex == nil || dst_tex == nil) {
+        log_text(m, "metal: cmd_scale_image_rect requires readable source and storage destination");
+        return 0u;
+    }
+    return dispatch_helper_pass(m, pipe_name, "cmd_scale_image_rect", src_tex, dst_tex, nil, parameters->buffer,
+                                parameters_offset, width, height, 8u, 8u, 1u)
+               ? 1u
+               : 0u;
 }
 
 // ---- occlusion queries (TODO(phase3)) ----
@@ -3910,6 +4072,7 @@ void release_swapchain_drawable_refs(s_metal_state *m)
     if (m->swapchain_image != 0) {
         m->swapchain_image->swizzled_view = nil;
         m->swapchain_image->array_view = nil;
+        m->swapchain_image->stencil_view = nil;
         m->swapchain_image->sampled_view = nil;
         m->swapchain_image->view = nil;
         m->swapchain_image->texture = nil;
@@ -4073,6 +4236,7 @@ gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
         if (img->view == nil)
             img->view = tex;
         img->sampled_view = img->view;
+        img->stencil_view = nil;
         img->array_view = nil;
         img->swizzled_view = nil;
         img->swizzled_swizzle = 0u;
