@@ -395,7 +395,7 @@ if [[ -f "$PATCH_VULKAN_PY" ]]; then
         if grep -q -- '--input' "$PATCH_VULKAN_PY" && grep -q -- '--output' "$PATCH_VULKAN_PY"; then
             python3 "$PATCH_VULKAN_PY" --input "$VULKAN_RELOADED_SRC" --output "$VULKAN_DARWIN_CPP"
         else
-            HALO3_RELOADED_ROOT="$RELOADED_ROOT" HALO3_BUILD_ROOT="$BUILD_ROOT" python3 "$PATCH_VULKAN_PY"
+            python3 "$PATCH_VULKAN_PY" "$VULKAN_RELOADED_SRC" "$VULKAN_DARWIN_CPP"
         fi
     fi
     if [[ -f "$VULKAN_DARWIN_CPP" ]]; then

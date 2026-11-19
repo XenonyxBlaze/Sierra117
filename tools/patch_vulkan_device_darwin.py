@@ -155,7 +155,7 @@ ANCHORS: list[tuple[str, str, str]] = [
         "    size_t msl_size = 0;\n"
         "    const struct s_metal_binding_entry *bindings = 0;\n"
         "    uint32_t binding_count = 0;\n"
-        "    if (shader_pack_msl_bridge_get_module(module_index, &msl_source, &msl_size, &bindings, &binding_count) == 0 &&\n"
+        "    if (shader_pack_msl_bridge_get_module(module_index, &msl_source, &msl_size, 0, 0, &bindings, &binding_count) == 0 &&\n"
         "        msl_source != 0 && msl_size > 0u) {\n"
         '        shader = metal_shader_create_msl(gpu, msl_source, msl_size, "main0");\n'
         "        if (shader != GPU_NULL_HANDLE && bindings != 0 && binding_count > 0u)\n"
