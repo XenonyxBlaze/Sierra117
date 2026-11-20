@@ -27,11 +27,13 @@
 #include <limits.h>
 #include <math.h>
 #include <new>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
 #include <string.h>
+#include <unistd.h>
 #include <vector>
 
 // opaque seam handle types (defined cleanly in the Metal backend)
@@ -42,6 +44,7 @@ struct s_gpu_buffer {
     uint32_t usage;
     uint32_t memory_usage;
     MTLResourceOptions resource_options;
+    void *owner;
 };
 
 struct s_gpu_image {
@@ -658,6 +661,16 @@ struct s_metal_state {
     bool render_bindings_dirty;
     bool compute_bindings_dirty;
 
+    // thread-safety & BDA residency state
+    pthread_mutex_t compiler_mutex;
+    bool has_compiler_mutex;
+    pthread_mutex_t ds_cache_mutex;
+    bool has_ds_cache_mutex;
+    pthread_mutex_t live_buffers_mutex;
+    bool has_live_buffers_mutex;
+    std::vector<s_gpu_buffer *> live_buffers;
+    bool has_bda;
+
     // cached objects & lifetimes
     std::vector<s_metal_ds_cache_entry> ds_cache;
     std::vector<s_metal_bind_group *> cached_bind_groups;
@@ -801,8 +814,12 @@ void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_crea
     caps->validation = ((info != 0 && info->validation != 0) || env_validation) ? 1u : 0u;
     caps->checkpoints = 0u;
 
-    // Phase 3 bring-up uses explicit vertex/export bindings via cmd_xenos_bind_memory.
-    caps->buffer_device_address = 0u;
+    // Enable 64-bit buffer device address (GPU VA) on Argument Buffers Tier 2 (macOS 13+ gpuAddress).
+    if (@available(macOS 13.0, *)) {
+        caps->buffer_device_address = (dev.argumentBuffersSupport == MTLArgumentBuffersTier2) ? 1u : 0u;
+    } else {
+        caps->buffer_device_address = 0u;
+    }
     caps->vertex_id_excludes_base_vertex = 0u; // Metal [[vertex_id]] includes baseVertex
     caps->point_sprites = 1u;                  // Metal supports [[point_size]]
     caps->triangle_fans = 0u;                  // Metal has no triangle fan primitive
@@ -819,6 +836,99 @@ void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_crea
     caps->max_stage_uniform_buffers = 31u;
     caps->max_dynamic_uniform_buffers = 14u;
     caps->max_bind_groups = 2u;
+}
+
+// ---- thread-safety & BDA residency helpers ----
+
+struct s_metal_mutex_guard {
+    pthread_mutex_t *mtx;
+    explicit s_metal_mutex_guard(pthread_mutex_t *mutex, bool enabled) : mtx(enabled ? mutex : 0)
+    {
+        if (mtx != 0)
+            pthread_mutex_lock(mtx);
+    }
+    ~s_metal_mutex_guard()
+    {
+        if (mtx != 0)
+            pthread_mutex_unlock(mtx);
+    }
+    s_metal_mutex_guard(const s_metal_mutex_guard &) = delete;
+    s_metal_mutex_guard &operator=(const s_metal_mutex_guard &) = delete;
+};
+
+void track_live_buffer(s_metal_state *m, s_gpu_buffer *buf)
+{
+    if (m == 0 || buf == 0)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    m->live_buffers.push_back(buf);
+}
+
+void untrack_live_buffer(s_metal_state *m, s_gpu_buffer *buf)
+{
+    if (m == 0 || buf == 0)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    auto it = std::find(m->live_buffers.begin(), m->live_buffers.end(), buf);
+    if (it != m->live_buffers.end()) {
+        *it = m->live_buffers.back();
+        m->live_buffers.pop_back();
+    }
+}
+
+void mark_live_buffers_resident_render(s_metal_state *m, id<MTLRenderCommandEncoder> enc)
+{
+    if (m == 0 || !m->has_bda || enc == nil)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    if (m->live_buffers.empty())
+        return;
+    std::vector<__unsafe_unretained id<MTLResource>> resources;
+    resources.reserve(m->live_buffers.size());
+    for (s_gpu_buffer *b : m->live_buffers) {
+        if (b != 0 && b->buffer != nil)
+            resources.push_back(b->buffer);
+    }
+    if (!resources.empty()) {
+        [enc useResources:resources.data()
+                    count:(NSUInteger)resources.size()
+                    usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                   stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    }
+}
+
+void mark_live_buffers_resident_compute(s_metal_state *m, id<MTLComputeCommandEncoder> enc)
+{
+    if (m == 0 || !m->has_bda || enc == nil)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    if (m->live_buffers.empty())
+        return;
+    std::vector<__unsafe_unretained id<MTLResource>> resources;
+    resources.reserve(m->live_buffers.size());
+    for (s_gpu_buffer *b : m->live_buffers) {
+        if (b != 0 && b->buffer != nil)
+            resources.push_back(b->buffer);
+    }
+    if (!resources.empty()) {
+        [enc useResources:resources.data()
+                    count:(NSUInteger)resources.size()
+                    usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    }
+}
+
+void mark_single_buffer_resident_if_active(s_metal_state *m, id<MTLBuffer> mtl_buf)
+{
+    if (m == 0 || !m->has_bda || m->recording == 0 || mtl_buf == nil)
+        return;
+    if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
+        [m->render_enc useResource:mtl_buf
+                             usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                            stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    } else if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil) {
+        [m->compute_enc useResource:mtl_buf
+                              usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    }
 }
 
 // ---- backend operations ----
@@ -869,6 +979,7 @@ id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char
     }
     m->encoder_kind = k_encoder_compute;
     m->compute_bindings_dirty = true;
+    mark_live_buffers_resident_compute(m, m->compute_enc);
     return m->compute_enc;
 }
 
@@ -894,10 +1005,12 @@ id<MTLBlitCommandEncoder> ensure_blit_encoder(s_metal_state *m, const char *call
     return m->blit_enc;
 }
 
-void destroy_frame_retired(s_metal_frame &f)
+void destroy_frame_retired(s_metal_state *m, s_metal_frame &f)
 {
     for (s_gpu_buffer *buf : f.retired_buffers) {
         if (buf != 0) {
+            untrack_live_buffer(m, buf);
+            buf->owner = 0;
             buf->mapped = 0;
             buf->buffer = nil;
             delete buf;
@@ -964,7 +1077,7 @@ void op_destroy(s_gpu_backend *gpu)
                     dispatch_semaphore_signal(f.semaphore);
                     f.semaphore_acquired = false;
                 }
-                destroy_frame_retired(f);
+                destroy_frame_retired(m, f);
                 f.semaphore = nil;
             }
             for (s_metal_bind_group *bg : m->cached_bind_groups)
@@ -980,7 +1093,18 @@ void op_destroy(s_gpu_backend *gpu)
                 delete (s_metal_bind_layout *)m->xenos_layout.textures;
                 m->has_xenos_layout = false;
             }
-            m->ds_cache.clear();
+            {
+                s_metal_mutex_guard ds_lock(&m->ds_cache_mutex, m->has_ds_cache_mutex);
+                m->ds_cache.clear();
+            }
+            {
+                s_metal_mutex_guard buf_lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+                for (s_gpu_buffer *b : m->live_buffers) {
+                    if (b != 0)
+                        b->owner = 0;
+                }
+                m->live_buffers.clear();
+            }
             m->current_drawable = nil;
             if (m->swapchain_image != 0) {
                 m->swapchain_image->swizzled_view = nil;
@@ -1001,6 +1125,18 @@ void op_destroy(s_gpu_backend *gpu)
             m->blit_sampler = nil;
             m->blit_vs = nil;
             m->blit_fs = nil;
+        }
+        if (m->has_live_buffers_mutex) {
+            pthread_mutex_destroy(&m->live_buffers_mutex);
+            m->has_live_buffers_mutex = false;
+        }
+        if (m->has_ds_cache_mutex) {
+            pthread_mutex_destroy(&m->ds_cache_mutex);
+            m->has_ds_cache_mutex = false;
+        }
+        if (m->has_compiler_mutex) {
+            pthread_mutex_destroy(&m->compiler_mutex);
+            m->has_compiler_mutex = false;
         }
         delete m;
     }
@@ -1073,7 +1209,7 @@ gpu_result op_get_pipeline_cache(s_gpu_backend *gpu, void *data, size_t *size)
 uint32_t op_pipelines_created(const s_gpu_backend *gpu)
 {
     const s_metal_state *m = mtl(gpu);
-    return m != 0 ? m->pipelines_created : 0u;
+    return m != 0 ? __atomic_load_n(&m->pipelines_created, __ATOMIC_RELAXED) : 0u;
 }
 
 uint32_t op_frame_index(const s_gpu_backend *gpu)
@@ -1239,7 +1375,10 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
         buf->usage = usage;
         buf->memory_usage = memory_usage;
         buf->resource_options = options;
+        buf->owner = m;
         buf->mapped = (memory_usage != k_gpu_memory_gpu) ? mtl_buf.contents : 0;
+        track_live_buffer(m, buf);
+        mark_single_buffer_resident_if_active(m, mtl_buf);
         m->stats.memory_allocations++;
         return buf;
     }
@@ -1247,9 +1386,11 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
 
 void op_buffer_destroy(s_gpu_backend *gpu, s_gpu_buffer *buffer)
 {
-    (void)gpu;
     if (buffer == 0)
         return;
+    s_metal_state *m = gpu != 0 ? mtl(gpu) : (s_metal_state *)buffer->owner;
+    untrack_live_buffer(m, buffer);
+    buffer->owner = 0;
     buffer->mapped = 0;
     buffer->buffer = nil;
     delete buffer;
@@ -1353,12 +1494,16 @@ gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t o
 
 void op_buffer_device_address(const s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t *out_lo, uint32_t *out_hi)
 {
-    (void)gpu;
-    (void)buffer;
+    uint64_t addr = 0ull;
+    const s_metal_state *m = gpu != 0 ? mtl(gpu) : 0;
+    if (m != 0 && m->has_bda && buffer != 0 && buffer->buffer != nil) {
+        if (@available(macOS 13.0, *))
+            addr = (uint64_t)buffer->buffer.gpuAddress;
+    }
     if (out_lo != 0)
-        *out_lo = 0u;
+        *out_lo = (uint32_t)(addr & 0xffffffffu);
     if (out_hi != 0)
-        *out_hi = 0u;
+        *out_hi = (uint32_t)(addr >> 32);
 }
 
 // ---- images, samplers ----
@@ -1579,13 +1724,411 @@ gpu_view op_image_swizzled_view(s_gpu_backend *gpu, s_gpu_image *image, uint32_t
 
 // ---- shader compilation, pipelines, and bind group helpers ----
 
+size_t find_matching_paren(const std::string &s, size_t open_idx)
+{
+    int depth = 0;
+    for (size_t i = open_idx; i < s.size(); i++) {
+        if (s[i] == '(')
+            depth++;
+        else if (s[i] == ')') {
+            depth--;
+            if (depth == 0)
+                return i;
+        }
+    }
+    return std::string::npos;
+}
+
+void replace_all_substr(std::string &s, const std::string &from, const std::string &to)
+{
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+// AMD RDNA1 Metal compiler (libAMDIL902.dylib) crashes with EXC_BAD_ACCESS in
+// llvm::ILTargetLowering::getPtrRsrcId when lowering loads/stores through
+// integer-to-pointer BDA casts (`reinterpret_cast<[const ]device XeWords*>(as_type<ulong>(uint2(...)))`)
+// sourced from constant buffer uint4 arrays (XeVertexFetch.stream[16] / XeSystem.memexport[4]).
+// Replacing those uint4 slots with identically-sized 16-byte Metal pointer descriptors preserves
+// the exact constant-buffer byte layout while giving AMDIL proper pointer resource descriptors.
+std::string rewrite_msl_bda_structs(const std::string &src)
+{
+    static const char k_needle[] = "as_type<ulong>(";
+    if (src.find(k_needle) == std::string::npos || src.find("struct XeWords") == std::string::npos)
+        return src;
+
+    std::string rewritten;
+    rewritten.reserve(src.size() + 256u);
+    bool rewrote_stream = false;
+    bool rewrote_memexport = false;
+
+    const std::string p_const = "reinterpret_cast<const device XeWords*>(";
+    const std::string p_mut = "reinterpret_cast<device XeWords*>(";
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t hit = src.find(k_needle, pos);
+        if (hit == std::string::npos) {
+            rewritten.append(src, pos, src.size() - pos);
+            break;
+        }
+        size_t cast_start = hit;
+        bool has_cast = false;
+        bool is_const_cast = false;
+        if (hit >= p_const.size() && src.compare(hit - p_const.size(), p_const.size(), p_const) == 0) {
+            cast_start = hit - p_const.size();
+            has_cast = true;
+            is_const_cast = true;
+        } else if (hit >= p_mut.size() && src.compare(hit - p_mut.size(), p_mut.size(), p_mut) == 0) {
+            cast_start = hit - p_mut.size();
+            has_cast = true;
+        }
+        if (!has_cast) {
+            rewritten.append(src, pos, hit - pos + 1u);
+            pos = hit + 1u;
+            continue;
+        }
+        size_t cast_open = hit - 1u;
+        size_t cast_close = find_matching_paren(src, cast_open);
+        size_t ulong_open = hit + sizeof(k_needle) - 2u; // '(' of as_type<ulong>(
+        size_t ulong_close = find_matching_paren(src, ulong_open);
+        if (cast_close == std::string::npos || ulong_close == std::string::npos || ulong_close > cast_close) {
+            rewritten.append(src, pos, hit - pos + 1u);
+            pos = hit + 1u;
+            continue;
+        }
+
+        std::string inner = src.substr(ulong_open + 1u, ulong_close - ulong_open - 1u);
+        if (inner.compare(0u, 6u, "uint2(") == 0 && inner.back() == ')')
+            inner = inner.substr(6u, inner.size() - 7u);
+
+        if (inner.size() > 3u && inner.compare(inner.size() - 3u, 3u, ".xy") == 0 &&
+            inner.find(".stream[") != std::string::npos && inner.find(',') == std::string::npos) {
+            rewritten.append(src, pos, cast_start - pos);
+            rewritten.append(inner.substr(0, inner.size() - 3u));
+            rewritten.append(".ptr");
+            rewrote_stream = true;
+            pos = cast_close + 1u;
+            continue;
+        }
+
+        int depth = 0;
+        size_t comma = std::string::npos;
+        for (size_t i = 0; i < inner.size(); i++) {
+            if (inner[i] == '(')
+                depth++;
+            else if (inner[i] == ')')
+                depth--;
+            else if (inner[i] == ',' && depth == 0) {
+                comma = i;
+                break;
+            }
+        }
+        if (comma != std::string::npos) {
+            std::string lo = inner.substr(0, comma);
+            if (lo.find(".memexport[") != std::string::npos && lo.find(".z") != std::string::npos) {
+                const char *null_ptr = is_const_cast ? ": (const device XeWords*)0" : ": (device XeWords*)0";
+                replace_all_substr(lo, ".z", ".ptr");
+                replace_all_substr(lo, ": 0u)", std::string(null_ptr) + ")");
+                if (lo.size() >= 4u && lo.compare(lo.size() - 4u, 4u, ": 0u") == 0)
+                    lo.replace(lo.size() - 4u, 4u, null_ptr);
+                rewritten.append(src, pos, cast_start - pos);
+                rewritten.append("(");
+                rewritten.append(lo);
+                rewritten.append(")");
+                rewrote_memexport = true;
+                pos = cast_close + 1u;
+                continue;
+            }
+        }
+
+        rewritten.append(src, pos, cast_close - pos + 1u);
+        pos = cast_close + 1u;
+    }
+
+    if (!rewrote_stream && !rewrote_memexport)
+        return src;
+
+    std::string decls;
+    if (rewrote_stream) {
+        decls += "\n\nstruct XeStreamDesc\n{\n    device XeWords* ptr;\n    uint z;\n    uint w;\n};";
+        replace_all_substr(rewritten, "uint4 stream[16];", "XeStreamDesc stream[16];");
+    }
+    if (rewrote_memexport) {
+        decls += "\n\nstruct XeMemexportDesc\n{\n    uint x;\n    uint y;\n    device XeWords* ptr;\n};";
+        replace_all_substr(rewritten, "uint4 memexport[4];", "XeMemexportDesc memexport[4];");
+    }
+
+    size_t xw_def = rewritten.find("struct XeWords\n{");
+    if (xw_def == std::string::npos)
+        xw_def = rewritten.find("struct XeWords {");
+    if (xw_def != std::string::npos) {
+        size_t semi = rewritten.find("};", xw_def);
+        if (semi != std::string::npos)
+            rewritten.insert(semi + 2u, decls);
+    }
+    return rewritten;
+}
+
+bool is_xpc_interrupted_error(NSError *err)
+{
+    if (err == nil)
+        return false;
+    NSString *desc = err.localizedDescription;
+    if (desc != nil) {
+        if ([desc rangeOfString:@"XPC_ERROR_CONNECTION_INTERRUPTED"].location != NSNotFound ||
+            [desc rangeOfString:@"interrupted connection"].location != NSNotFound) {
+            return true;
+        }
+    }
+    NSError *underlying = err.userInfo[NSUnderlyingErrorKey];
+    if (underlying != nil && underlying != err)
+        return is_xpc_interrupted_error(underlying);
+    return false;
+}
+
+id<MTLLibrary> compile_library_locked(s_metal_state *m, NSString *src, MTLCompileOptions *opts, NSError **out_err)
+{
+    s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+    NSError *err = nil;
+    for (uint32_t attempt = 0u; attempt < 3u; attempt++) {
+        err = nil;
+        id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:opts error:&err];
+        if (lib != nil) {
+            if (out_err != 0)
+                *out_err = nil;
+            return lib;
+        }
+        if (!is_xpc_interrupted_error(err) || attempt == 2u)
+            break;
+        log_text(m, "metal: newLibraryWithSource XPC_ERROR_CONNECTION_INTERRUPTED (attempt %u/3), retrying after 50ms",
+                 attempt + 1u);
+        usleep(50000);
+    }
+    if (out_err != 0)
+        *out_err = err;
+    return nil;
+}
+
+id<MTLFunction> specialize_function_locked(s_metal_state *m, id<MTLLibrary> lib, NSString *name,
+                                           MTLFunctionConstantValues *fcv, NSError **out_err)
+{
+    s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+    NSError *err = nil;
+    for (uint32_t attempt = 0u; attempt < 3u; attempt++) {
+        err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fcv error:&err];
+        if (fn != nil) {
+            if (out_err != 0)
+                *out_err = nil;
+            return fn;
+        }
+        if (!is_xpc_interrupted_error(err) || attempt == 2u)
+            break;
+        log_text(m,
+                 "metal: newFunctionWithName:constantValues: XPC_ERROR_CONNECTION_INTERRUPTED (attempt %u/3), "
+                 "retrying after 50ms",
+                 attempt + 1u);
+        usleep(50000);
+    }
+    if (out_err != 0)
+        *out_err = err;
+    return nil;
+}
+
+id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderPipelineDescriptor *rpd,
+                                                    NSError **out_err)
+{
+    s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+    if (m->binary_archive != nil) {
+        if (@available(macOS 11.0, *)) {
+            rpd.binaryArchives = @[ m->binary_archive ];
+            [m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:nil];
+        }
+    }
+    NSError *err = nil;
+    for (uint32_t attempt = 0u; attempt < 3u; attempt++) {
+        err = nil;
+        id<MTLRenderPipelineState> pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (pso != nil) {
+            if (out_err != 0)
+                *out_err = nil;
+            return pso;
+        }
+        if (!is_xpc_interrupted_error(err) || attempt == 2u)
+            break;
+        log_text(m,
+                 "metal: newRenderPipelineStateWithDescriptor XPC_ERROR_CONNECTION_INTERRUPTED (attempt %u/3), "
+                 "retrying after 50ms",
+                 attempt + 1u);
+        usleep(50000);
+    }
+    if (out_err != 0)
+        *out_err = err;
+    return nil;
+}
+
+id<MTLComputePipelineState> create_compute_pso_locked(s_metal_state *m, MTLComputePipelineDescriptor *cpd,
+                                                      NSError **out_err)
+{
+    s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+    if (m->binary_archive != nil) {
+        if (@available(macOS 11.0, *)) {
+            cpd.binaryArchives = @[ m->binary_archive ];
+            [m->binary_archive addComputePipelineFunctionsWithDescriptor:cpd error:nil];
+        }
+    }
+    NSError *err = nil;
+    for (uint32_t attempt = 0u; attempt < 3u; attempt++) {
+        err = nil;
+        id<MTLComputePipelineState> cpso = [m->device newComputePipelineStateWithDescriptor:cpd
+                                                                                    options:MTLPipelineOptionNone
+                                                                                 reflection:nil
+                                                                                      error:&err];
+        if (cpso != nil) {
+            if (out_err != 0)
+                *out_err = nil;
+            return cpso;
+        }
+        if (!is_xpc_interrupted_error(err) || attempt == 2u)
+            break;
+        log_text(m,
+                 "metal: newComputePipelineStateWithDescriptor XPC_ERROR_CONNECTION_INTERRUPTED (attempt %u/3), "
+                 "retrying after 50ms",
+                 attempt + 1u);
+        usleep(50000);
+    }
+    if (out_err != 0)
+        *out_err = err;
+    return nil;
+}
+
+void count_vertex_descriptor_entries(MTLVertexDescriptor *vd, uint32_t *out_attrs, uint32_t *out_layouts)
+{
+    uint32_t attrs = 0u;
+    uint32_t layouts = 0u;
+    if (vd != nil) {
+        for (NSUInteger i = 0u; i < 31u; i++) {
+            MTLVertexAttributeDescriptor *a = vd.attributes[i];
+            if (a != nil && a.format != MTLVertexFormatInvalid)
+                attrs++;
+            MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+            if (l != nil && (l.stride != 0u || l.stepFunction != MTLVertexStepFunctionPerVertex))
+                layouts++;
+        }
+    }
+    if (out_attrs != 0)
+        *out_attrs = attrs;
+    if (out_layouts != 0)
+        *out_layouts = layouts;
+}
+
+bool validate_render_pipeline_descriptor(s_metal_state *m, MTLRenderPipelineDescriptor *rpd)
+{
+    if (m == 0 || m->device == nil || rpd == nil)
+        return false;
+    if (rpd.vertexFunction == nil) {
+        log_text(m, "metal: invalid render pipeline descriptor: missing vertexFunction");
+        return false;
+    }
+    for (uint32_t i = 0u; i < GPU_MAX_COLOR_ATTACHMENTS; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+        if (ca != nil && ca.pixelFormat == MTLPixelFormatInvalid &&
+            (ca.blendingEnabled || ca.writeMask != MTLColorWriteMaskAll)) {
+            log_text(m,
+                     "metal: invalid render pipeline descriptor: colorAttachment[%u] has MTLPixelFormatInvalid "
+                     "with blend=%u writeMask=0x%lx",
+                     i, (unsigned)ca.blendingEnabled, (unsigned long)ca.writeMask);
+            return false;
+        }
+    }
+    if (rpd.depthAttachmentPixelFormat != MTLPixelFormatInvalid &&
+        rpd.stencilAttachmentPixelFormat != MTLPixelFormatInvalid &&
+        rpd.depthAttachmentPixelFormat != rpd.stencilAttachmentPixelFormat) {
+        log_text(m,
+                 "metal: invalid render pipeline descriptor: mismatched depth (%lu) vs stencil (%lu) pixel format "
+                 "(D24S8=%u)",
+                 (unsigned long)rpd.depthAttachmentPixelFormat, (unsigned long)rpd.stencilAttachmentPixelFormat,
+                 (unsigned)m->device.isDepth24Stencil8PixelFormatSupported);
+        return false;
+    }
+    if (rpd.vertexDescriptor != nil) {
+        for (NSUInteger i = 0u; i < 31u; i++) {
+            MTLVertexAttributeDescriptor *a = rpd.vertexDescriptor.attributes[i];
+            if (a != nil && a.format != MTLVertexFormatInvalid) {
+                if (a.bufferIndex >= 31u) {
+                    log_text(m, "metal: invalid vertexDescriptor attr[%lu] bufferIndex=%lu",
+                             (unsigned long)i, (unsigned long)a.bufferIndex);
+                    return false;
+                }
+                MTLVertexBufferLayoutDescriptor *l = rpd.vertexDescriptor.layouts[a.bufferIndex];
+                if (l != nil && l.stepFunction != MTLVertexStepFunctionConstant && l.stride == 0u) {
+                    log_text(m,
+                             "metal: invalid vertexDescriptor layout[%lu] stride=0 with stepFunction=%lu for attr[%lu]",
+                             (unsigned long)a.bufferIndex, (unsigned long)l.stepFunction, (unsigned long)i);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void log_render_pipeline_diagnostics(s_metal_state *m, NSError *err, const s_metal_shader *vs_sh,
+                                     const s_metal_shader *fs_sh, MTLRenderPipelineDescriptor *rpd,
+                                     const s_gpu_graphics_state *state)
+{
+    uint32_t vd_attrs = 0u, vd_layouts = 0u;
+    count_vertex_descriptor_entries(rpd.vertexDescriptor, &vd_attrs, &vd_layouts);
+    const NSUInteger vs_fc = rpd.vertexFunction != nil ? rpd.vertexFunction.functionConstantsDictionary.count : 0u;
+    const NSUInteger fs_fc = rpd.fragmentFunction != nil ? rpd.fragmentFunction.functionConstantsDictionary.count : 0u;
+    log_text(m,
+             "metal: newRenderPipelineStateWithDescriptor failed: domain=%s code=%ld desc=%s | vs=%p(%s,fc=%lu) "
+             "fs=%p(%s,fc=%lu) colors=[%lu,%lu,%lu,%lu] depth=%lu stencil=%lu samples=%lu topo=%u(cls=%lu) "
+             "vd(attrs=%u,layouts=%u)",
+             err != nil && err.domain != nil ? err.domain.UTF8String : "none",
+             err != nil ? (long)err.code : 0L,
+             err != nil ? err.localizedDescription.UTF8String : "unknown error",
+             (const void *)vs_sh, vs_sh != 0 ? vs_sh->default_entry : "null", (unsigned long)vs_fc,
+             (const void *)fs_sh, fs_sh != 0 ? fs_sh->default_entry : "null", (unsigned long)fs_fc,
+             (unsigned long)rpd.colorAttachments[0].pixelFormat,
+             (unsigned long)rpd.colorAttachments[1].pixelFormat,
+             (unsigned long)rpd.colorAttachments[2].pixelFormat,
+             (unsigned long)rpd.colorAttachments[3].pixelFormat,
+             (unsigned long)rpd.depthAttachmentPixelFormat,
+             (unsigned long)rpd.stencilAttachmentPixelFormat,
+             (unsigned long)rpd.rasterSampleCount,
+             state != 0 ? state->topology : 0u,
+             (unsigned long)rpd.inputPrimitiveTopology,
+             vd_attrs, vd_layouts);
+}
+
+void log_compute_pipeline_diagnostics(s_metal_state *m, NSError *err, const s_metal_shader *sh, const char *entry,
+                                      id<MTLFunction> fn, uint32_t tg_x, uint32_t tg_y, uint32_t tg_z)
+{
+    const NSUInteger fc = fn != nil ? fn.functionConstantsDictionary.count : 0u;
+    log_text(m,
+             "metal: newComputePipelineStateWithDescriptor failed: domain=%s code=%ld desc=%s | sh=%p(entry=%s,fc=%lu) "
+             "tg=(%u,%u,%u)",
+             err != nil && err.domain != nil ? err.domain.UTF8String : "none",
+             err != nil ? (long)err.code : 0L,
+             err != nil ? err.localizedDescription.UTF8String : "unknown error",
+             (const void *)sh, entry != 0 ? entry : (sh != 0 ? sh->default_entry : "null"), (unsigned long)fc,
+             tg_x, tg_y, tg_z);
+}
+
 s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t size, const char *entry_point)
 {
     if (m == 0 || m->device == nil || source == 0 || size == 0u)
         return 0;
 
     @autoreleasepool {
-        NSString *src = [[NSString alloc] initWithBytes:source length:size encoding:NSUTF8StringEncoding];
+        std::string patched = rewrite_msl_bda_structs(std::string((const char *)source, size));
+        NSString *src = [[NSString alloc] initWithBytes:patched.data()
+                                                 length:patched.size()
+                                               encoding:NSUTF8StringEncoding];
         if (src == nil) {
             log_text(m, "metal: invalid UTF-8 MSL shader source (%zu bytes)", size);
             return 0;
@@ -1595,9 +2138,11 @@ s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t 
             opts.languageVersion = MTLLanguageVersion3_0;
 
         NSError *err = nil;
-        id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:opts error:&err];
+        id<MTLLibrary> lib = compile_library_locked(m, src, opts, &err);
         if (lib == nil) {
-            log_text(m, "metal: MSL compilation failed: %s",
+            log_text(m, "metal: MSL compilation failed: domain=%s code=%ld %s",
+                     err != nil && err.domain != nil ? err.domain.UTF8String : "none",
+                     err != nil ? (long)err.code : 0L,
                      err != nil ? err.localizedDescription.UTF8String : "unknown error");
             return 0;
         }
@@ -1607,6 +2152,7 @@ s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t 
             return 0;
         sh->library = lib;
 
+        s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
         const char *resolved_entry = entry_point;
         id<MTLFunction> fn = nil;
         if (resolved_entry != 0 && resolved_entry[0] != '\0') {
@@ -1649,6 +2195,8 @@ id<MTLFunction> resolve_shader_function_impl(s_metal_state *m, s_metal_shader *s
 {
     if (sh == 0 || sh->library == nil)
         return nil;
+
+    s_metal_mutex_guard lock(m != 0 ? &m->compiler_mutex : 0, m != 0 && m->has_compiler_mutex);
 
     const char *resolved_entry = entry;
     if (resolved_entry == 0 || resolved_entry[0] == '\0') {
@@ -1727,9 +2275,7 @@ id<MTLFunction> resolve_shader_function_impl(s_metal_state *m, s_metal_shader *s
         [fcv setConstantValue:&val type:MTLDataTypeBool atIndex:0];
         NSError *err = nil;
         id<MTLFunction> spec_fn =
-            [sh->library newFunctionWithName:[NSString stringWithUTF8String:resolved_entry]
-                              constantValues:fcv
-                                       error:&err];
+            specialize_function_locked(m, sh->library, [NSString stringWithUTF8String:resolved_entry], fcv, &err);
         if (spec_fn == nil) {
             log_text(m, "metal: function_constant(0) specialization failed for '%s' (alpha_test=%u): %s",
                      resolved_entry, (unsigned)alpha_test_enable,
@@ -1771,17 +2317,21 @@ void compile_helper_pipelines(s_metal_state *m)
                 continue;
             }
             NSError *err = nil;
-            id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:opts error:&err];
+            id<MTLLibrary> lib = compile_library_locked(m, src, opts, &err);
             if (lib == nil) {
                 log_text(m, "metal: helper shader '%s' MSL compile failed: %s", entry.name,
                          err != nil ? err.localizedDescription.UTF8String : "unknown error");
                 continue;
             }
-            id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
-            if (fn == nil) {
-                NSArray<NSString *> *names = lib.functionNames;
-                if (names.count > 0u)
-                    fn = [lib newFunctionWithName:names[0]];
+            id<MTLFunction> fn = nil;
+            {
+                s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+                fn = [lib newFunctionWithName:@"main0"];
+                if (fn == nil) {
+                    NSArray<NSString *> *names = lib.functionNames;
+                    if (names.count > 0u)
+                        fn = [lib newFunctionWithName:names[0]];
+                }
             }
             if (fn == nil) {
                 log_text(m, "metal: helper shader '%s' entry point not found", entry.name);
@@ -1789,17 +2339,8 @@ void compile_helper_pipelines(s_metal_state *m)
             }
             MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
             cpd.computeFunction = fn;
-            if (m->binary_archive != nil) {
-                if (@available(macOS 11.0, *)) {
-                    cpd.binaryArchives = @[ m->binary_archive ];
-                    [m->binary_archive addComputePipelineFunctionsWithDescriptor:cpd error:nil];
-                }
-            }
             err = nil;
-            id<MTLComputePipelineState> cpso = [m->device newComputePipelineStateWithDescriptor:cpd
-                                                                                        options:MTLPipelineOptionNone
-                                                                                     reflection:nil
-                                                                                          error:&err];
+            id<MTLComputePipelineState> cpso = create_compute_pso_locked(m, cpd, &err);
             if (cpso == nil) {
                 log_text(m, "metal: helper shader '%s' compute PSO failed: %s", entry.name,
                          err != nil ? err.localizedDescription.UTF8String : "unknown error");
@@ -1838,6 +2379,8 @@ id<MTLDepthStencilState> get_depth_stencil_state(s_metal_state *m, const s_gpu_g
 {
     if (m == 0 || m->device == nil)
         return nil;
+
+    s_metal_mutex_guard ds_lock(&m->ds_cache_mutex, m->has_ds_cache_mutex);
 
     const bool d_test = st.depth_test != 0u;
     const bool d_write = d_test && st.depth_write != 0u;
@@ -2359,6 +2902,8 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
         return 0;
 
     @autoreleasepool {
+        s_metal_mutex_guard comp_lock(&m->compiler_mutex, m->has_compiler_mutex);
+
         id<MTLFunction> vs_fn = nil;
         id<MTLFunction> fs_fn = nil;
         s_metal_shader *vs_sh = 0;
@@ -2371,8 +2916,10 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
             } else if (stages[i].stage == k_gpu_stage_fragment) {
                 fs_sh = sh;
                 fs_fn = resolve_shader_function_impl(m, sh, stages[i].entry, true, alpha_test_enable);
-                if (sh != 0 && fs_fn == nil)
+                if (sh != 0 && fs_fn == nil) {
+                    log_text(m, "metal: graphics_pipeline_create_stages failed to resolve fragment function");
                     return 0;
+                }
             }
         }
         if (vs_fn == nil) {
@@ -2383,16 +2930,26 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
         MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
         rpd.vertexFunction = vs_fn;
         rpd.fragmentFunction = fs_fn;
-        rpd.rasterSampleCount = state->sample_count > 0u ? state->sample_count : 1u;
+        NSUInteger req_samples = state->sample_count > 0u ? (NSUInteger)state->sample_count : 1u;
+        if (![m->device supportsTextureSampleCount:req_samples]) {
+            log_text(m, "metal: unsupported rasterSampleCount=%lu; clamping to 1", (unsigned long)req_samples);
+            req_samples = 1u;
+        }
+        rpd.rasterSampleCount = req_samples;
         rpd.alphaToCoverageEnabled = state->alpha_to_coverage != 0u;
 
         const uint32_t color_count =
             state->color_attachment_count <= GPU_MAX_COLOR_ATTACHMENTS ? state->color_attachment_count
                                                                        : GPU_MAX_COLOR_ATTACHMENTS;
         for (uint32_t i = 0u; i < color_count; i++) {
-            const MTLPixelFormat fmt = resolve_pixel_format(m->device, state->color_formats[i]);
-            if (fmt == MTLPixelFormatInvalid)
+            if (state->color_formats[i] == k_gpu_format_undefined)
                 continue;
+            const MTLPixelFormat fmt = resolve_pixel_format(m->device, state->color_formats[i]);
+            if (fmt == MTLPixelFormatInvalid) {
+                log_text(m, "metal: graphics pipeline color attachment %u unsupported format %u",
+                         i, state->color_formats[i]);
+                return 0;
+            }
             MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
             ca.pixelFormat = fmt;
             const s_gpu_blend_attachment &b = state->blend[i];
@@ -2407,23 +2964,30 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
                                                                 : MTLColorWriteMaskAll;
         }
 
-        if (state->depth_format != k_gpu_format_undefined)
-            rpd.depthAttachmentPixelFormat = resolve_pixel_format(m->device, state->depth_format);
-        if (state->stencil_format != k_gpu_format_undefined)
-            rpd.stencilAttachmentPixelFormat = resolve_pixel_format(m->device, state->stencil_format);
-
-        if (m->binary_archive != nil) {
-            if (@available(macOS 11.0, *)) {
-                rpd.binaryArchives = @[ m->binary_archive ];
-                [m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:nil];
+        if (state->depth_format != k_gpu_format_undefined) {
+            const MTLPixelFormat d_fmt = resolve_pixel_format(m->device, state->depth_format);
+            if (d_fmt == MTLPixelFormatInvalid) {
+                log_text(m, "metal: graphics pipeline unsupported depth format %u", state->depth_format);
+                return 0;
             }
+            rpd.depthAttachmentPixelFormat = d_fmt;
+        }
+        if (state->stencil_format != k_gpu_format_undefined) {
+            const MTLPixelFormat s_fmt = resolve_pixel_format(m->device, state->stencil_format);
+            if (s_fmt == MTLPixelFormatInvalid) {
+                log_text(m, "metal: graphics pipeline unsupported stencil format %u", state->stencil_format);
+                return 0;
+            }
+            rpd.stencilAttachmentPixelFormat = s_fmt;
         }
 
+        if (!validate_render_pipeline_descriptor(m, rpd))
+            return 0;
+
         NSError *err = nil;
-        id<MTLRenderPipelineState> pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        id<MTLRenderPipelineState> pso = create_render_pso_locked(m, rpd, &err);
         if (pso == nil) {
-            log_text(m, "metal: newRenderPipelineStateWithDescriptor failed: %s",
-                     err != nil ? err.localizedDescription.UTF8String : "unknown error");
+            log_render_pipeline_diagnostics(m, err, vs_sh, fs_sh, rpd, state);
             return 0;
         }
 
@@ -2449,7 +3013,7 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
             pipe->has_fs_bindings = true;
             pipe->fs_bindings = fs_sh->bindings;
         }
-        m->pipelines_created++;
+        __atomic_fetch_add(&m->pipelines_created, 1u, __ATOMIC_RELAXED);
         return pipe;
     }
 }
@@ -2472,6 +3036,8 @@ gpu_pipeline_handle create_compute_handle_internal(s_metal_state *m, gpu_shader 
         return GPU_NULL_HANDLE;
 
     @autoreleasepool {
+        s_metal_mutex_guard comp_lock(&m->compiler_mutex, m->has_compiler_mutex);
+
         s_metal_shader *sh = (s_metal_shader *)module;
         id<MTLFunction> fn = resolve_shader_function(m, sh, entry);
         if (fn == nil)
@@ -2479,21 +3045,11 @@ gpu_pipeline_handle create_compute_handle_internal(s_metal_state *m, gpu_shader 
 
         MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
         cpd.computeFunction = fn;
-        if (m->binary_archive != nil) {
-            if (@available(macOS 11.0, *)) {
-                cpd.binaryArchives = @[ m->binary_archive ];
-                [m->binary_archive addComputePipelineFunctionsWithDescriptor:cpd error:nil];
-            }
-        }
 
         NSError *err = nil;
-        id<MTLComputePipelineState> cpso = [m->device newComputePipelineStateWithDescriptor:cpd
-                                                                                    options:MTLPipelineOptionNone
-                                                                                 reflection:nil
-                                                                                      error:&err];
+        id<MTLComputePipelineState> cpso = create_compute_pso_locked(m, cpd, &err);
         if (cpso == nil) {
-            log_text(m, "metal: newComputePipelineStateWithDescriptor failed: %s",
-                     err != nil ? err.localizedDescription.UTF8String : "unknown error");
+            log_compute_pipeline_diagnostics(m, err, sh, entry, fn, tg_x, tg_y, tg_z);
             return GPU_NULL_HANDLE;
         }
 
@@ -2547,7 +3103,7 @@ s_gpu_pipeline *op_pipeline_adopt(s_gpu_backend *gpu, gpu_pipeline_handle handle
     pipe->has_cs_bindings = h->has_cs_bindings;
     pipe->cs_bindings = std::move(h->cs_bindings);
     delete h;
-    m->pipelines_created++;
+    __atomic_fetch_add(&m->pipelines_created, 1u, __ATOMIC_RELAXED);
     return pipe;
 }
 
@@ -2822,7 +3378,7 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         dispatch_semaphore_wait(f.semaphore, DISPATCH_TIME_FOREVER);
         f.semaphore_acquired = true;
 
-        destroy_frame_retired(f);
+        destroy_frame_retired(m, f);
         f.submitted_cb = nil;
 
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
@@ -3191,6 +3747,8 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         m->rendering_width = width;
         m->rendering_height = height;
 
+        mark_live_buffers_resident_render(m, enc);
+
         m->viewport = MTLViewport{ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
         m->has_viewport = true;
         m->scissor = MTLScissorRect{ 0u, 0u, width, height };
@@ -3270,7 +3828,7 @@ bool ensure_blit_pipeline(s_metal_state *m, MTLPixelFormat dst_format)
     rpd.fragmentFunction = m->blit_fs;
     rpd.colorAttachments[0].pixelFormat = dst_format;
     NSError *err = nil;
-    m->blit_pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
+    m->blit_pso = create_render_pso_locked(m, rpd, &err);
     if (m->blit_pso == nil) {
         log_text(m, "metal: blit render pipeline failed: %s",
                  err != nil ? err.localizedDescription.UTF8String : "unknown error");
@@ -4554,6 +5112,19 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
         m->log_context = (info != 0 && info->log != 0) ? info->log_context : 0;
         m->stats.gpu_frame_ms = -1.0f;
 
+        {
+            pthread_mutexattr_t attr;
+            if (pthread_mutexattr_init(&attr) == 0) {
+                pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+                m->has_compiler_mutex = (pthread_mutex_init(&m->compiler_mutex, &attr) == 0);
+                pthread_mutexattr_destroy(&attr);
+            }
+            if (!m->has_compiler_mutex)
+                m->has_compiler_mutex = (pthread_mutex_init(&m->compiler_mutex, 0) == 0);
+            m->has_ds_cache_mutex = (pthread_mutex_init(&m->ds_cache_mutex, 0) == 0);
+            m->has_live_buffers_mutex = (pthread_mutex_init(&m->live_buffers_mutex, 0) == 0);
+        }
+
         id<MTLDevice> dev = select_metal_device(m, info);
         if (dev == nil) {
             log_text(m, "metal: failed to find a Metal GPU device");
@@ -4609,6 +5180,7 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
         self->base.rendering_height_ptr = &m->rendering_height;
 
         populate_caps(&self->base.caps, dev, info);
+        m->has_bda = (self->base.caps.buffer_device_address != 0u);
 
 #if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
         compile_helper_pipelines(m);
@@ -4621,12 +5193,13 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
                 metal_gpu_backend_set_layer(&self->base, minfo->ca_metal_layer);
         }
 
-        log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, BC=%u, D24S8=%u)",
+        log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, BDA=%u, BC=%u, D24S8=%u)",
                  self->base.caps.device_name,
                  self->base.caps.api_major,
                  self->base.caps.api_minor,
                  dev.isLowPower ? "low-power" : "discrete",
                  (unsigned)dev.argumentBuffersSupport + 1u,
+                 self->base.caps.buffer_device_address,
                  (unsigned)dev.supportsBCTextureCompression,
                  (unsigned)dev.isDepth24Stencil8PixelFormatSupported);
 
