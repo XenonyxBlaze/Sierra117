@@ -288,4 +288,245 @@ inline uint32_t metal_fan_expand_indexed_u16(const uint16_t *src_indices, uint32
     return n;
 }
 
+/* ---- Xenos D3DDECLTYPE helpers for CPU RECTLIST expansion ---- */
+
+inline float metal_rect_f16_to_f32(uint16_t h)
+{
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (uint32_t)((h >> 10) & 0x1fu);
+    uint32_t mant = (uint32_t)(h & 0x03ffu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 127u - 14u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                e--;
+            }
+            mant &= 0x03ffu;
+            bits = sign | (e << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4u);
+    return out;
+}
+
+inline uint16_t metal_rect_f32_to_f16(float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, 4u);
+    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    const uint32_t abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) {
+        return (uint16_t)(sign | 0x7e00u | (uint16_t)((abs_bits >> 13) & 0x03ffu));
+    }
+    if (abs_bits >= 0x47800000u) {
+        return (uint16_t)(sign | 0x7c00u);
+    }
+    if (abs_bits < 0x38800000u) {
+        if (abs_bits < 0x33000000u)
+            return sign;
+        const uint32_t shift = 113u - (abs_bits >> 23);
+        const uint32_t mant = 0x00800000u | (abs_bits & 0x007fffffu);
+        const uint32_t round_bit = 1u << (shift + 12u);
+        uint32_t val = mant >> (shift + 13u);
+        if ((mant & (round_bit - 1u)) > 0u || (val & 1u) != 0u) {
+            if ((mant & round_bit) != 0u)
+                val++;
+        }
+        return (uint16_t)(sign | val);
+    }
+    const uint32_t exp = ((abs_bits >> 23) - 112u) << 10;
+    const uint32_t mant = (abs_bits >> 13) & 0x03ffu;
+    const uint32_t rem = abs_bits & 0x1fffu;
+    uint16_t res = (uint16_t)(sign | exp | mant);
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u))
+        res++;
+    return res;
+}
+
+inline void metal_rect_extrapolate_f16(const uint8_t *a, const uint8_t *b, const uint8_t *c,
+                                       uint8_t *out_d, uint32_t byte_size)
+{
+    for (uint32_t i = 0u; i + 2u <= byte_size; i += 2u) {
+        uint16_t ha, hb, hc;
+        memcpy(&ha, a + i, 2u);
+        memcpy(&hb, b + i, 2u);
+        memcpy(&hc, c + i, 2u);
+        const float fd = metal_rect_f16_to_f32(ha) + metal_rect_f16_to_f32(hb) - metal_rect_f16_to_f32(hc);
+        const uint16_t hd = metal_rect_f32_to_f16(fd);
+        memcpy(out_d + i, &hd, 2u);
+    }
+}
+
+inline int64_t metal_rect_clamp_i64(int64_t v, int64_t lo, int64_t hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline void metal_rect_extrapolate_packed32(uint32_t format, bool is_signed, const uint8_t *a, const uint8_t *b,
+                                            const uint8_t *c, uint8_t *out_d)
+{
+    static const uint8_t k_offsets_2_10_10_10[4] = { 0u, 10u, 20u, 30u };
+    static const uint8_t k_widths_2_10_10_10[4] = { 10u, 10u, 10u, 2u };
+    static const uint8_t k_offsets_10_11_11[4] = { 0u, 11u, 22u, 0u };
+    static const uint8_t k_widths_10_11_11[4] = { 11u, 11u, 10u, 0u };
+    static const uint8_t k_offsets_11_11_10[4] = { 0u, 10u, 21u, 0u };
+    static const uint8_t k_widths_11_11_10[4] = { 10u, 11u, 11u, 0u };
+
+    const uint8_t *offsets = format == 7u ? k_offsets_2_10_10_10
+                           : format == 16u ? k_offsets_10_11_11 : k_offsets_11_11_10;
+    const uint8_t *widths = format == 7u ? k_widths_2_10_10_10
+                          : format == 16u ? k_widths_10_11_11 : k_widths_11_11_10;
+
+    uint32_t wa, wb, wc;
+    memcpy(&wa, a, 4u);
+    memcpy(&wb, b, 4u);
+    memcpy(&wc, c, 4u);
+
+    uint32_t wd = 0u;
+    for (uint32_t comp = 0u; comp < 4u; comp++) {
+        const uint32_t w = widths[comp];
+        if (w == 0u)
+            continue;
+        const uint32_t off = offsets[comp];
+        const uint32_t mask = (1u << w) - 1u;
+        if (is_signed) {
+            const uint32_t sign_bit = 1u << (w - 1u);
+            const auto sext = [&](uint32_t raw) -> int64_t {
+                const uint32_t u = (raw >> off) & mask;
+                return (u & sign_bit) != 0u ? (int64_t)(int32_t)(u | ~mask) : (int64_t)u;
+            };
+            const int64_t lo = -(int64_t)sign_bit;
+            const int64_t hi = (int64_t)sign_bit - 1;
+            const int64_t res = metal_rect_clamp_i64(sext(wa) + sext(wb) - sext(wc), lo, hi);
+            wd |= ((uint32_t)res & mask) << off;
+        } else {
+            const int64_t va = (int64_t)((wa >> off) & mask);
+            const int64_t vb = (int64_t)((wb >> off) & mask);
+            const int64_t vc = (int64_t)((wc >> off) & mask);
+            const int64_t res = metal_rect_clamp_i64(va + vb - vc, 0, (int64_t)mask);
+            wd |= ((uint32_t)res & mask) << off;
+        }
+    }
+    memcpy(out_d, &wd, 4u);
+}
+
+/* Decodes host-order Xenos vertex element XY coordinates to float for diagonal detection. */
+inline bool metal_rect_decode_xy(uint32_t d3d_type, const uint8_t *elem, float out_xy[2])
+{
+    if (elem == 0 || out_xy == 0)
+        return false;
+    const uint32_t format = d3d_type & 0x3fu;
+    const bool is_signed = ((d3d_type >> 8) & 1u) != 0u;
+    switch (format) {
+    case 37u: /* 32_32_FLOAT */
+    case 57u: /* 32_32_32_FLOAT */
+    case 38u: /* 32_32_32_32_FLOAT */
+        memcpy(out_xy, elem, 8u);
+        return true;
+    case 31u: /* 16_16_FLOAT */
+    case 32u: /* 16_16_16_16_FLOAT */ {
+        uint16_t h[2];
+        memcpy(h, elem, 4u);
+        out_xy[0] = metal_rect_f16_to_f32(h[0]);
+        out_xy[1] = metal_rect_f16_to_f32(h[1]);
+        return true;
+    }
+    case 25u: /* 16_16 */
+    case 26u: /* 16_16_16_16 */ {
+        uint16_t h[2];
+        memcpy(h, elem, 4u);
+        out_xy[0] = is_signed ? (float)(int16_t)h[0] : (float)h[0];
+        out_xy[1] = is_signed ? (float)(int16_t)h[1] : (float)h[1];
+        return true;
+    }
+    case 34u: /* 32_32 */
+    case 35u: /* 32_32_32_32 */ {
+        uint32_t w[2];
+        memcpy(w, elem, 8u);
+        out_xy[0] = is_signed ? (float)(int32_t)w[0] : (float)w[0];
+        out_xy[1] = is_signed ? (float)(int32_t)w[1] : (float)w[1];
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+/* Extrapolates one host-order Xenos vertex element (d = a + b - c).
+ * Returns false (and copies `a`) only for truly unsupported Xenos vertex formats. */
+inline bool metal_rect_extrapolate_xenos_element(uint32_t d3d_type, const uint8_t *a, const uint8_t *b,
+                                                 const uint8_t *c, uint8_t *out_d, uint32_t byte_size)
+{
+    if (byte_size == 0u)
+        return true;
+    if (memcmp(a, b, byte_size) == 0 && memcmp(a, c, byte_size) == 0) {
+        memcpy(out_d, a, byte_size);
+        return true;
+    }
+
+    const uint32_t format = d3d_type & 0x3fu;
+    const bool is_signed = ((d3d_type >> 8) & 1u) != 0u;
+    switch (format) {
+    case 36u: /* 32_FLOAT */
+    case 37u: /* 32_32_FLOAT */
+    case 57u: /* 32_32_32_FLOAT */
+    case 38u: /* 32_32_32_32_FLOAT */
+        metal_rect_extrapolate_attr_bytes(k_metal_rect_attr_f32, a, b, c, out_d, byte_size);
+        return true;
+    case 31u: /* 16_16_FLOAT */
+    case 32u: /* 16_16_16_16_FLOAT */
+        metal_rect_extrapolate_f16(a, b, c, out_d, byte_size);
+        return true;
+    case 6u: /* 8_8_8_8 */
+        metal_rect_extrapolate_attr_bytes(is_signed ? k_metal_rect_attr_i8 : k_metal_rect_attr_u8,
+                                          a, b, c, out_d, byte_size);
+        return true;
+    case 25u: /* 16_16 */
+    case 26u: /* 16_16_16_16 */
+        metal_rect_extrapolate_attr_bytes(is_signed ? k_metal_rect_attr_i16 : k_metal_rect_attr_u16,
+                                          a, b, c, out_d, byte_size);
+        return true;
+    case 33u: /* 32 */
+    case 34u: /* 32_32 */
+    case 35u: /* 32_32_32_32 */
+        for (uint32_t i = 0u; i + 4u <= byte_size; i += 4u) {
+            uint32_t ua, ub, uc;
+            memcpy(&ua, a + i, 4u);
+            memcpy(&ub, b + i, 4u);
+            memcpy(&uc, c + i, 4u);
+            uint32_t ud;
+            if (is_signed) {
+                const int64_t r = (int64_t)(int32_t)ua + (int64_t)(int32_t)ub - (int64_t)(int32_t)uc;
+                ud = (uint32_t)(int32_t)metal_rect_clamp_i64(r, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+            } else {
+                const int64_t r = (int64_t)ua + (int64_t)ub - (int64_t)uc;
+                ud = (uint32_t)metal_rect_clamp_i64(r, 0, (int64_t)UINT32_MAX);
+            }
+            memcpy(out_d + i, &ud, 4u);
+        }
+        return true;
+    case 7u:  /* 2_10_10_10 */
+    case 16u: /* 10_11_11 */
+    case 17u: /* 11_11_10 */
+        if (byte_size >= 4u) {
+            metal_rect_extrapolate_packed32(format, is_signed, a, b, c, out_d);
+            return true;
+        }
+        memcpy(out_d, a, byte_size);
+        return false;
+    default:
+        memcpy(out_d, a, byte_size);
+        return false;
+    }
+}
+
 #endif /* PORT_D3D_METAL_RECT_EXPAND_H */
