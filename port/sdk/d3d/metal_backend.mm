@@ -44,6 +44,7 @@ struct s_gpu_buffer {
     uint32_t usage;
     uint32_t memory_usage;
     MTLResourceOptions resource_options;
+    void *owner;
 };
 
 struct s_gpu_image {
@@ -660,11 +661,15 @@ struct s_metal_state {
     bool render_bindings_dirty;
     bool compute_bindings_dirty;
 
-    // thread-safety state
+    // thread-safety & BDA residency state
     pthread_mutex_t compiler_mutex;
     bool has_compiler_mutex;
     pthread_mutex_t ds_cache_mutex;
     bool has_ds_cache_mutex;
+    pthread_mutex_t live_buffers_mutex;
+    bool has_live_buffers_mutex;
+    std::vector<s_gpu_buffer *> live_buffers;
+    bool has_bda;
 
     // cached objects & lifetimes
     std::vector<s_metal_ds_cache_entry> ds_cache;
@@ -809,8 +814,12 @@ void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_crea
     caps->validation = ((info != 0 && info->validation != 0) || env_validation) ? 1u : 0u;
     caps->checkpoints = 0u;
 
-    // Phase 3 bring-up uses explicit vertex/export bindings via cmd_xenos_bind_memory.
-    caps->buffer_device_address = 0u;
+    // Enable 64-bit buffer device address (GPU VA) on Argument Buffers Tier 2 (macOS 13+ gpuAddress).
+    if (@available(macOS 13.0, *)) {
+        caps->buffer_device_address = (dev.argumentBuffersSupport == MTLArgumentBuffersTier2) ? 1u : 0u;
+    } else {
+        caps->buffer_device_address = 0u;
+    }
     caps->vertex_id_excludes_base_vertex = 0u; // Metal [[vertex_id]] includes baseVertex
     caps->point_sprites = 1u;                  // Metal supports [[point_size]]
     caps->triangle_fans = 0u;                  // Metal has no triangle fan primitive
@@ -846,6 +855,81 @@ struct s_metal_mutex_guard {
     s_metal_mutex_guard(const s_metal_mutex_guard &) = delete;
     s_metal_mutex_guard &operator=(const s_metal_mutex_guard &) = delete;
 };
+
+void track_live_buffer(s_metal_state *m, s_gpu_buffer *buf)
+{
+    if (m == 0 || buf == 0)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    m->live_buffers.push_back(buf);
+}
+
+void untrack_live_buffer(s_metal_state *m, s_gpu_buffer *buf)
+{
+    if (m == 0 || buf == 0)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    auto it = std::find(m->live_buffers.begin(), m->live_buffers.end(), buf);
+    if (it != m->live_buffers.end()) {
+        *it = m->live_buffers.back();
+        m->live_buffers.pop_back();
+    }
+}
+
+void mark_live_buffers_resident_render(s_metal_state *m, id<MTLRenderCommandEncoder> enc)
+{
+    if (m == 0 || !m->has_bda || enc == nil)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    if (m->live_buffers.empty())
+        return;
+    std::vector<__unsafe_unretained id<MTLResource>> resources;
+    resources.reserve(m->live_buffers.size());
+    for (s_gpu_buffer *b : m->live_buffers) {
+        if (b != 0 && b->buffer != nil)
+            resources.push_back(b->buffer);
+    }
+    if (!resources.empty()) {
+        [enc useResources:resources.data()
+                    count:(NSUInteger)resources.size()
+                    usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                   stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    }
+}
+
+void mark_live_buffers_resident_compute(s_metal_state *m, id<MTLComputeCommandEncoder> enc)
+{
+    if (m == 0 || !m->has_bda || enc == nil)
+        return;
+    s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+    if (m->live_buffers.empty())
+        return;
+    std::vector<__unsafe_unretained id<MTLResource>> resources;
+    resources.reserve(m->live_buffers.size());
+    for (s_gpu_buffer *b : m->live_buffers) {
+        if (b != 0 && b->buffer != nil)
+            resources.push_back(b->buffer);
+    }
+    if (!resources.empty()) {
+        [enc useResources:resources.data()
+                    count:(NSUInteger)resources.size()
+                    usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    }
+}
+
+void mark_single_buffer_resident_if_active(s_metal_state *m, id<MTLBuffer> mtl_buf)
+{
+    if (m == 0 || !m->has_bda || m->recording == 0 || mtl_buf == nil)
+        return;
+    if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
+        [m->render_enc useResource:mtl_buf
+                             usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                            stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    } else if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil) {
+        [m->compute_enc useResource:mtl_buf
+                              usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    }
+}
 
 // ---- backend operations ----
 
@@ -895,6 +979,7 @@ id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char
     }
     m->encoder_kind = k_encoder_compute;
     m->compute_bindings_dirty = true;
+    mark_live_buffers_resident_compute(m, m->compute_enc);
     return m->compute_enc;
 }
 
@@ -920,10 +1005,12 @@ id<MTLBlitCommandEncoder> ensure_blit_encoder(s_metal_state *m, const char *call
     return m->blit_enc;
 }
 
-void destroy_frame_retired(s_metal_frame &f)
+void destroy_frame_retired(s_metal_state *m, s_metal_frame &f)
 {
     for (s_gpu_buffer *buf : f.retired_buffers) {
         if (buf != 0) {
+            untrack_live_buffer(m, buf);
+            buf->owner = 0;
             buf->mapped = 0;
             buf->buffer = nil;
             delete buf;
@@ -990,7 +1077,7 @@ void op_destroy(s_gpu_backend *gpu)
                     dispatch_semaphore_signal(f.semaphore);
                     f.semaphore_acquired = false;
                 }
-                destroy_frame_retired(f);
+                destroy_frame_retired(m, f);
                 f.semaphore = nil;
             }
             for (s_metal_bind_group *bg : m->cached_bind_groups)
@@ -1009,6 +1096,14 @@ void op_destroy(s_gpu_backend *gpu)
             {
                 s_metal_mutex_guard ds_lock(&m->ds_cache_mutex, m->has_ds_cache_mutex);
                 m->ds_cache.clear();
+            }
+            {
+                s_metal_mutex_guard buf_lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
+                for (s_gpu_buffer *b : m->live_buffers) {
+                    if (b != 0)
+                        b->owner = 0;
+                }
+                m->live_buffers.clear();
             }
             m->current_drawable = nil;
             if (m->swapchain_image != 0) {
@@ -1030,6 +1125,10 @@ void op_destroy(s_gpu_backend *gpu)
             m->blit_sampler = nil;
             m->blit_vs = nil;
             m->blit_fs = nil;
+        }
+        if (m->has_live_buffers_mutex) {
+            pthread_mutex_destroy(&m->live_buffers_mutex);
+            m->has_live_buffers_mutex = false;
         }
         if (m->has_ds_cache_mutex) {
             pthread_mutex_destroy(&m->ds_cache_mutex);
@@ -1276,7 +1375,10 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
         buf->usage = usage;
         buf->memory_usage = memory_usage;
         buf->resource_options = options;
+        buf->owner = m;
         buf->mapped = (memory_usage != k_gpu_memory_gpu) ? mtl_buf.contents : 0;
+        track_live_buffer(m, buf);
+        mark_single_buffer_resident_if_active(m, mtl_buf);
         m->stats.memory_allocations++;
         return buf;
     }
@@ -1284,9 +1386,11 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
 
 void op_buffer_destroy(s_gpu_backend *gpu, s_gpu_buffer *buffer)
 {
-    (void)gpu;
     if (buffer == 0)
         return;
+    s_metal_state *m = gpu != 0 ? mtl(gpu) : (s_metal_state *)buffer->owner;
+    untrack_live_buffer(m, buffer);
+    buffer->owner = 0;
     buffer->mapped = 0;
     buffer->buffer = nil;
     delete buffer;
@@ -1390,12 +1494,16 @@ gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t o
 
 void op_buffer_device_address(const s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t *out_lo, uint32_t *out_hi)
 {
-    (void)gpu;
-    (void)buffer;
+    uint64_t addr = 0ull;
+    const s_metal_state *m = gpu != 0 ? mtl(gpu) : 0;
+    if (m != 0 && m->has_bda && buffer != 0 && buffer->buffer != nil) {
+        if (@available(macOS 13.0, *))
+            addr = (uint64_t)buffer->buffer.gpuAddress;
+    }
     if (out_lo != 0)
-        *out_lo = 0u;
+        *out_lo = (uint32_t)(addr & 0xffffffffu);
     if (out_hi != 0)
-        *out_hi = 0u;
+        *out_hi = (uint32_t)(addr >> 32);
 }
 
 // ---- images, samplers ----
@@ -3270,7 +3378,7 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         dispatch_semaphore_wait(f.semaphore, DISPATCH_TIME_FOREVER);
         f.semaphore_acquired = true;
 
-        destroy_frame_retired(f);
+        destroy_frame_retired(m, f);
         f.submitted_cb = nil;
 
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
@@ -3638,6 +3746,8 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         m->rendering = 1u;
         m->rendering_width = width;
         m->rendering_height = height;
+
+        mark_live_buffers_resident_render(m, enc);
 
         m->viewport = MTLViewport{ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
         m->has_viewport = true;
@@ -5012,6 +5122,7 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
             if (!m->has_compiler_mutex)
                 m->has_compiler_mutex = (pthread_mutex_init(&m->compiler_mutex, 0) == 0);
             m->has_ds_cache_mutex = (pthread_mutex_init(&m->ds_cache_mutex, 0) == 0);
+            m->has_live_buffers_mutex = (pthread_mutex_init(&m->live_buffers_mutex, 0) == 0);
         }
 
         id<MTLDevice> dev = select_metal_device(m, info);
@@ -5069,6 +5180,7 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
         self->base.rendering_height_ptr = &m->rendering_height;
 
         populate_caps(&self->base.caps, dev, info);
+        m->has_bda = (self->base.caps.buffer_device_address != 0u);
 
 #if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
         compile_helper_pipelines(m);
@@ -5081,12 +5193,13 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
                 metal_gpu_backend_set_layer(&self->base, minfo->ca_metal_layer);
         }
 
-        log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, BC=%u, D24S8=%u)",
+        log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, BDA=%u, BC=%u, D24S8=%u)",
                  self->base.caps.device_name,
                  self->base.caps.api_major,
                  self->base.caps.api_minor,
                  dev.isLowPower ? "low-power" : "discrete",
                  (unsigned)dev.argumentBuffersSupport + 1u,
+                 self->base.caps.buffer_device_address,
                  (unsigned)dev.supportsBCTextureCompression,
                  (unsigned)dev.isDepth24Stencil8PixelFormatSupported);
 
