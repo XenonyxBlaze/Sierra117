@@ -14,21 +14,38 @@ struct port_sdl3_window {
     SDL_WindowID window_id;
     unsigned int width;
     unsigned int height;
+    unsigned int logical_width;
+    unsigned int logical_height;
     unsigned long revision;
     int focused;
     int should_close;
     int owns_sdl_video;
+    port_sdl3_event_callback event_cb;
+    void *event_userdata;
 };
 
 static int g_sdl3_video_owners = 0;
 
+static int sdl3_headless_env(void)
+{
+    const char *headless = getenv("HALO3_HEADLESS");
+    return headless != 0 && headless[0] == '1' && headless[1] == 0;
+}
+
 static void sdl3_refresh_extent(port_sdl3_window *win, int bump_revision)
 {
+    int lw = 0;
+    int lh = 0;
+    if (SDL_GetWindowSize(win->window, &lw, &lh) && lw > 0 && lh > 0) {
+        win->logical_width = (unsigned int)lw;
+        win->logical_height = (unsigned int)lh;
+    }
+
     int pw = 0;
     int ph = 0;
     if (!SDL_GetWindowSizeInPixels(win->window, &pw, &ph)) {
-        if (!SDL_GetWindowSize(win->window, &pw, &ph))
-            return;
+        pw = lw;
+        ph = lh;
     }
     if (pw > 0 && ph > 0) {
         if (bump_revision && ((unsigned int)pw != win->width || (unsigned int)ph != win->height))
@@ -42,6 +59,8 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
                                                       int resizable, int hidden)
 {
     if (width == 0 || height == 0)
+        return 0;
+    if (!hidden && sdl3_headless_env())
         return 0;
 
     int owns_video = 0;
@@ -100,10 +119,14 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
     win->window_id = SDL_GetWindowID(window);
     win->width = width;
     win->height = height;
+    win->logical_width = width;
+    win->logical_height = height;
     win->revision = 1;
     win->focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0 ? 1 : 0;
     win->should_close = 0;
     win->owns_sdl_video = owns_video;
+    win->event_cb = 0;
+    win->event_userdata = 0;
     sdl3_refresh_extent(win, 0);
     return win;
 }
@@ -162,9 +185,37 @@ void port_sdl3_window_extent(const port_sdl3_window *win, unsigned int *width, u
         *revision = win->revision;
 }
 
+void port_sdl3_window_logical_extent(const port_sdl3_window *win, unsigned int *width, unsigned int *height)
+{
+    if (win == 0) {
+        if (width != 0)
+            *width = 0;
+        if (height != 0)
+            *height = 0;
+        return;
+    }
+    if (width != 0)
+        *width = win->logical_width;
+    if (height != 0)
+        *height = win->logical_height;
+}
+
+unsigned int port_sdl3_window_id(const port_sdl3_window *win)
+{
+    return win != 0 ? (unsigned int)win->window_id : 0u;
+}
+
 int port_sdl3_window_is_focused(const port_sdl3_window *win)
 {
     return win != 0 ? win->focused : 0;
+}
+
+void port_sdl3_window_set_event_callback(port_sdl3_window *win, port_sdl3_event_callback callback, void *userdata)
+{
+    if (win == 0)
+        return;
+    win->event_cb = callback;
+    win->event_userdata = userdata;
 }
 
 int port_sdl3_window_poll(port_sdl3_window *win)
@@ -184,6 +235,7 @@ int port_sdl3_window_poll(port_sdl3_window *win)
             break;
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_METAL_VIEW_RESIZED:
             if (ev.window.windowID == win->window_id)
                 sdl3_refresh_extent(win, 1);
             break;
@@ -198,6 +250,8 @@ int port_sdl3_window_poll(port_sdl3_window *win)
         default:
             break;
         }
+        if (win->event_cb != 0)
+            win->event_cb(&ev, win->event_userdata);
     }
     return win->should_close ? 0 : 1;
 }

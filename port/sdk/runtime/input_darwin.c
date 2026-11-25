@@ -4,9 +4,12 @@
 
 #include <SDL3/SDL.h>
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static pthread_mutex_t g_pads_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct {
     SDL_Gamepad *pad;
@@ -113,9 +116,17 @@ static unsigned short read_buttons(SDL_Gamepad *pad)
 
 int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int poll)
 {
-    memset(out, 0, sizeof(*out));
-    if (user >= PORT_INPUT_USER_COUNT || !ensure_sdl_gamepad())
+    if (out == 0)
         return 0;
+    memset(out, 0, sizeof(*out));
+    if (user >= PORT_INPUT_USER_COUNT)
+        return 0;
+
+    pthread_mutex_lock(&g_pads_lock);
+    if (!ensure_sdl_gamepad()) {
+        pthread_mutex_unlock(&g_pads_lock);
+        return 0;
+    }
 
     SDL_UpdateGamepads();
 
@@ -124,8 +135,10 @@ int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int p
 
     if (g_pads[user].pad == 0) {
         const long long now = now_ms();
-        if (now < g_pads[user].next_probe)
+        if (now < g_pads[user].next_probe) {
+            pthread_mutex_unlock(&g_pads_lock);
             return 0;
+        }
         int count = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&count);
         if (ids != 0) {
@@ -143,6 +156,7 @@ int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int p
         }
         if (g_pads[user].pad == 0) {
             g_pads[user].next_probe = now + 2000;
+            pthread_mutex_unlock(&g_pads_lock);
             return 0;
         }
     }
@@ -183,33 +197,47 @@ int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int p
         g_pads[user].pressed = 0;
         g_pads[user].pulled_lt = g_pads[user].pulled_rt = 0;
     }
+    pthread_mutex_unlock(&g_pads_lock);
     return 1;
 }
 
 int port_input_hardware_vibration(unsigned long user, unsigned short left, unsigned short right)
 {
-    if (user >= PORT_INPUT_USER_COUNT || !g_pads_init || g_pads[user].pad == 0)
+    if (user >= PORT_INPUT_USER_COUNT)
         return 0;
+    pthread_mutex_lock(&g_pads_lock);
+    if (!g_pads_init || g_pads[user].pad == 0) {
+        pthread_mutex_unlock(&g_pads_lock);
+        return 0;
+    }
     const long long now = now_ms();
     const int on = left != 0 || right != 0;
     if (left == g_pads[user].rumble_left && right == g_pads[user].rumble_right &&
-        (!on || now - g_pads[user].rumble_started < 30000))
+        (!on || now - g_pads[user].rumble_started < 30000)) {
+        pthread_mutex_unlock(&g_pads_lock);
         return 1;
+    }
     (void)SDL_RumbleGamepad(g_pads[user].pad, left, right, on ? 65535u : 0u);
     g_pads[user].rumble_left = left;
     g_pads[user].rumble_right = right;
     g_pads[user].rumble_started = now;
+    pthread_mutex_unlock(&g_pads_lock);
     return 1;
 }
 
 void port_input_hardware_shutdown(void)
 {
-    if (!g_pads_init)
+    pthread_mutex_lock(&g_pads_lock);
+    if (!g_pads_init) {
+        pthread_mutex_unlock(&g_pads_lock);
         return;
+    }
     for (unsigned long i = 0; i < PORT_INPUT_USER_COUNT; i++)
         close_pad(i);
     if (g_owns_gamepad_subsys) {
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         g_owns_gamepad_subsys = 0;
     }
+    g_pads_init = 0;
+    pthread_mutex_unlock(&g_pads_lock);
 }
