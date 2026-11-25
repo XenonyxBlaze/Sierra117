@@ -29,8 +29,19 @@ void *port_sdl3_window_sdl_handle(const port_sdl3_window *win);
 void port_sdl3_window_extent(const port_sdl3_window *win, unsigned int *width, unsigned int *height,
                              unsigned long *revision);
 
+/* Writes current logical window dimensions matching SDL mouse coordinates (any pointer may be NULL). */
+void port_sdl3_window_logical_extent(const port_sdl3_window *win, unsigned int *width, unsigned int *height);
+
+/* Returns the SDL_WindowID for this window, or 0. */
+unsigned int port_sdl3_window_id(const port_sdl3_window *win);
+
 /* Returns 1 when the window currently has focus, 0 otherwise. */
 int port_sdl3_window_is_focused(const port_sdl3_window *win);
+
+/* Registers an optional per-event callback invoked inside port_sdl3_window_poll after internal
+ * window state (close, extent, focus) has been updated. `sdl_event` points to `const SDL_Event *`. */
+typedef void (*port_sdl3_event_callback)(const void *sdl_event, void *userdata);
+void port_sdl3_window_set_event_callback(port_sdl3_window *win, port_sdl3_event_callback callback, void *userdata);
 
 /* Polls pending SDL events without blocking, updating extent, revision, and focus.
  * Returns 1 while open, 0 when quit or close is requested. */
