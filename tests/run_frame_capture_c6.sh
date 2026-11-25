@@ -139,7 +139,15 @@ nonzero_frames = 0
 zero_cache = {}
 sample_cap = 65536
 detailed_limit = 16
+if total_files <= detailed_limit:
+    detailed_indices = set(range(total_files))
+else:
+    step = (total_files - 1) / float(detailed_limit - 1)
+    detailed_indices = {int(round(i * step)) for i in range(detailed_limit)}
+    detailed_indices.add(0)
+    detailed_indices.add(total_files - 1)
 printed_zero_summary = False
+printed_detail_note = False
 
 print(f"\n--- PPM Frame Analysis ({total_files} files) ---")
 
@@ -160,7 +168,7 @@ for idx, fp in enumerate(frames):
         zero_cache[len(data)] = zeros
 
     if data == zeros:
-        if complete_frames <= 3 or idx == total_files - 1:
+        if complete_frames <= 3 or idx in detailed_indices:
             print(f"  {name}: {w}x{h} maxval={maxval} min=(0,0,0) max=(0,0,0) nonzero=0/{n_pix} (0.00%) unique=1 mean_lum=0.00")
         elif not printed_zero_summary:
             print("  ... (intermediate all-zero frames omitted; all checked) ...")
@@ -168,6 +176,12 @@ for idx, fp in enumerate(frames):
         continue
 
     nonzero_frames += 1
+    if idx not in detailed_indices:
+        if not printed_detail_note:
+            print(f"  ... (fast non-zero check on all frames; detailed RGB/luminance stats on {len(detailed_indices)} evenly spaced frames) ...")
+            printed_detail_note = True
+        continue
+
     r = data[0::3]
     g = data[1::3]
     b = data[2::3]
@@ -184,13 +198,10 @@ for idx, fp in enumerate(frames):
     uniq_colors = len(set(zip(r[::stride], g[::stride], b[::stride])))
     uniq_tag = f"~{uniq_colors}(sampled 1/{stride})" if stride > 1 else f"{uniq_colors}"
 
-    if nonzero_frames <= detailed_limit or idx == total_files - 1:
-        print(
-            f"  {name}: {w}x{h} maxval={maxval} min={rgb_min} max={rgb_max} "
-            f"nonzero={nz_count}/{n_pix} ({nz_pct:.2f}%) unique={uniq_tag} mean_lum={mean_lum:.2f}"
-        )
-    elif nonzero_frames == detailed_limit + 1:
-        print("  ... (additional non-zero frames omitted; see NONZERO_FRAMES total) ...")
+    print(
+        f"  {name}: {w}x{h} maxval={maxval} min={rgb_min} max={rgb_max} "
+        f"nonzero={nz_count}/{n_pix} ({nz_pct:.2f}%) unique={uniq_tag} mean_lum={mean_lum:.2f}"
+    )
 
 print(f"COMPLETE_FRAMES={complete_frames} (truncated={truncated_frames})")
 print(f"NONZERO_FRAMES={nonzero_frames}/{complete_frames}")

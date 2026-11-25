@@ -43,7 +43,15 @@ int main(void)
         const s_gpu_caps *caps = gpu_caps(gpu);
         CHECK(caps != 0, "gpu_caps non-null");
         CHECK(caps->kind == k_gpu_backend_metal, "caps.kind == k_gpu_backend_metal");
-        CHECK(caps->buffer_device_address == 0u, "caps.buffer_device_address == 0");
+        // Tier 2 Metal devices on macOS 13+ advertise BDA via MTLBuffer.gpuAddress;
+        // Tier 1 / older macOS keeps it disabled (0).
+        CHECK(caps->buffer_device_address == 0u || caps->buffer_device_address == 1u,
+              "caps.buffer_device_address is boolean (0 or 1)");
+#if defined(__APPLE__)
+        if (@available(macOS 13.0, *)) {
+            CHECK(caps->buffer_device_address == 1u, "caps.buffer_device_address == 1 on macOS 13+ Tier 2");
+        }
+#endif
         CHECK(caps->vertex_id_excludes_base_vertex == 0u, "caps.vertex_id_excludes_base_vertex == 0");
         CHECK(caps->point_sprites == 1u, "caps.point_sprites == 1");
         CHECK(caps->triangle_fans == 0u, "caps.triangle_fans == 0");
@@ -109,7 +117,11 @@ int main(void)
 
         uint32_t addr_lo = 1u, addr_hi = 1u;
         gpu_buffer_device_address(gpu, shared_buf, &addr_lo, &addr_hi);
-        CHECK(addr_lo == 0u && addr_hi == 0u, "device_address returns (0, 0) when bda==0");
+        if (caps->buffer_device_address) {
+            CHECK((addr_lo | addr_hi) != 0u, "device_address returns non-zero GPU address when bda==1");
+        } else {
+            CHECK(addr_lo == 0u && addr_hi == 0u, "device_address returns (0, 0) when bda==0");
+        }
 
         gpu_buffer_destroy(gpu, shared_buf);
 
