@@ -20,9 +20,16 @@
         }                                                                      \
     } while (0)
 
+struct s_test_log_state {
+    bool capture;
+    uint32_t count;
+};
+
 static void test_log(void *context, const char *text)
 {
-    (void)context;
+    s_test_log_state *state = (s_test_log_state *)context;
+    if (state != 0 && state->capture)
+        state->count++;
     if (text != 0)
         fprintf(stdout, "[backend] %s", text);
 }
@@ -53,6 +60,7 @@ static uint32_t u8_abs_diff(uint8_t a, uint8_t b)
 int main(void)
 {
     @autoreleasepool {
+        s_test_log_state log_state = {};
         s_gpu_backend_create_info info = {};
         info.application_name = "halo3_metal_edram_ops_test";
         info.window_system = k_gpu_window_system_none;
@@ -60,6 +68,7 @@ int main(void)
         info.frames_in_flight = 2;
         info.device_index = -1; // discrete GPU first (AMD Radeon Pro 5300M)
         info.log = test_log;
+        info.log_context = &log_state;
 
         s_gpu_backend *gpu = 0;
         CHECK(metal_gpu_backend_create(&info, &gpu) == k_gpu_ok && gpu != 0,
@@ -579,6 +588,181 @@ int main(void)
             gpu_image_destroy(gpu, packed_20e4);
             gpu_image_destroy(gpu, packed_u24);
             gpu_image_destroy(gpu, ds_img);
+        }
+
+        // ---- 7. Mid-render-pass copy_image, convert_pwl, and pack_depth_stencil ----
+        {
+            const uint32_t k_w = 4u, k_h = 4u;
+            const uint32_t k_sw = 8u, k_sh = 8u;
+            const uint32_t k_bytes = k_w * k_h * 4u;
+            const uint32_t k_scaled_bytes = k_sw * k_sh * 4u;
+
+            s_gpu_image_desc rt_desc = {};
+            rt_desc.view_type = k_gpu_view_2d;
+            rt_desc.format = k_gpu_format_r8g8b8a8_unorm;
+            rt_desc.width = k_w;
+            rt_desc.height = k_h;
+            rt_desc.usage = k_gpu_image_color_attachment | k_gpu_image_sampled | k_gpu_image_transfer_src;
+
+            s_gpu_image_desc copy_desc = {};
+            copy_desc.view_type = k_gpu_view_2d;
+            copy_desc.format = k_gpu_format_r8g8b8a8_unorm;
+            copy_desc.width = k_w;
+            copy_desc.height = k_h;
+            copy_desc.usage = k_gpu_image_transfer_dst | k_gpu_image_transfer_src | k_gpu_image_sampled;
+
+            s_gpu_image_desc scaled_desc = {};
+            scaled_desc.view_type = k_gpu_view_2d;
+            scaled_desc.format = k_gpu_format_r8g8b8a8_unorm;
+            scaled_desc.width = k_sw;
+            scaled_desc.height = k_sh;
+            scaled_desc.usage = k_gpu_image_color_attachment | k_gpu_image_transfer_src | k_gpu_image_sampled;
+
+            s_gpu_image_desc storage_desc = {};
+            storage_desc.view_type = k_gpu_view_2d;
+            storage_desc.format = k_gpu_format_r8g8b8a8_unorm;
+            storage_desc.width = k_w;
+            storage_desc.height = k_h;
+            storage_desc.usage = k_gpu_image_sampled | k_gpu_image_storage | k_gpu_image_transfer_src;
+
+            s_gpu_image_desc ds_desc = {};
+            ds_desc.view_type = k_gpu_view_2d;
+            ds_desc.format = caps->depth_stencil_format;
+            ds_desc.width = k_w;
+            ds_desc.height = k_h;
+            ds_desc.usage = k_gpu_image_depth_stencil_attachment | k_gpu_image_sampled;
+
+            s_gpu_image *rt_copy_src = gpu_image_create(gpu, &rt_desc);
+            s_gpu_image *copy_dst = gpu_image_create(gpu, &copy_desc);
+            s_gpu_image *scaled_dst = gpu_image_create(gpu, &scaled_desc);
+            s_gpu_image *pwl_src = gpu_image_create(gpu, &rt_desc);
+            s_gpu_image *pwl_dst = gpu_image_create(gpu, &storage_desc);
+            s_gpu_image *ds_img = gpu_image_create(gpu, &ds_desc);
+            s_gpu_image *packed_u24 = gpu_image_create(gpu, &storage_desc);
+            CHECK(rt_copy_src != 0 && copy_dst != 0 && scaled_dst != 0 && pwl_src != 0 && pwl_dst != 0 &&
+                  ds_img != 0 && packed_u24 != 0,
+                  "mid-render-pass test images created");
+
+            s_gpu_buffer *rb_copy = gpu_buffer_create(gpu, k_bytes, k_gpu_buffer_transfer_dst, k_gpu_memory_readback);
+            s_gpu_buffer *rb_scaled =
+                gpu_buffer_create(gpu, k_scaled_bytes, k_gpu_buffer_transfer_dst, k_gpu_memory_readback);
+            s_gpu_buffer *rb_pwl = gpu_buffer_create(gpu, k_bytes, k_gpu_buffer_transfer_dst, k_gpu_memory_readback);
+            s_gpu_buffer *rb_depth = gpu_buffer_create(gpu, k_bytes, k_gpu_buffer_transfer_dst, k_gpu_memory_readback);
+            CHECK(rb_copy != 0 && rb_scaled != 0 && rb_pwl != 0 && rb_depth != 0,
+                  "mid-render-pass readback buffers created");
+
+            log_state.count = 0u;
+            log_state.capture = true;
+
+            CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "mid-render-pass frame begin");
+
+            // 7a. exact gpu_cmd_copy_image inside an active render pass
+            s_gpu_clear copy_clr = {};
+            copy_clr.flags = k_gpu_clear_color;
+            copy_clr.color_mask = 1u;
+            copy_clr.color[0] = 0.0f;
+            copy_clr.color[1] = 1.0f;
+            copy_clr.color[2] = 0.0f;
+            copy_clr.color[3] = 1.0f;
+            gpu_cmd_begin_rendering(gpu, &rt_copy_src, 1u, 0, &copy_clr);
+            CHECK(gpu_rendering(gpu, 0, 0) == 1, "rendering active before mid-pass copy_image");
+            gpu_cmd_copy_image(gpu, rt_copy_src, 0, 0, k_w, k_h, copy_dst, 0u, 0u, 0, 0, k_w, k_h);
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "mid-pass copy_image ended active render pass");
+            gpu_cmd_end_rendering(gpu);
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "end_rendering after mid-pass copy_image is safe/idempotent");
+
+            // 7b. scaled gpu_cmd_copy_image inside an active render pass
+            s_gpu_clear scaled_clr = {};
+            scaled_clr.flags = k_gpu_clear_color;
+            scaled_clr.color_mask = 1u;
+            scaled_clr.color[0] = 1.0f;
+            scaled_clr.color[1] = 0.0f;
+            scaled_clr.color[2] = 1.0f;
+            scaled_clr.color[3] = 1.0f;
+            gpu_cmd_begin_rendering(gpu, &rt_copy_src, 1u, 0, &scaled_clr);
+            CHECK(gpu_rendering(gpu, 0, 0) == 1, "rendering active before mid-pass scaled copy_image");
+            gpu_cmd_copy_image(gpu, rt_copy_src, 0, 0, k_w, k_h, scaled_dst, 0u, 0u, 0, 0, k_sw, k_sh);
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "mid-pass scaled copy_image ended active render pass");
+            gpu_cmd_end_rendering(gpu);
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "end_rendering after mid-pass scaled copy_image is safe/idempotent");
+
+            // 7c. gpu_cmd_convert_pwl inside an active render pass
+            s_gpu_clear pwl_clr = {};
+            pwl_clr.flags = k_gpu_clear_color;
+            pwl_clr.color_mask = 1u;
+            pwl_clr.color[0] = 0.0f;
+            pwl_clr.color[1] = 64.0f / 255.0f;
+            pwl_clr.color[2] = 128.0f / 255.0f;
+            pwl_clr.color[3] = 200.0f / 255.0f;
+            gpu_cmd_begin_rendering(gpu, &pwl_src, 1u, 0, &pwl_clr);
+            CHECK(gpu_rendering(gpu, 0, 0) == 1, "rendering active before mid-pass convert_pwl");
+            CHECK(gpu_cmd_convert_pwl(gpu, pwl_src, pwl_dst, 1u) == 1u, "mid-pass convert_pwl succeeded");
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "mid-pass convert_pwl ended active render pass");
+            gpu_cmd_end_rendering(gpu);
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "end_rendering after mid-pass convert_pwl is safe/idempotent");
+
+            // 7d. gpu_cmd_pack_depth_stencil inside an active render pass
+            s_gpu_clear ds_clr = {};
+            ds_clr.flags = k_gpu_clear_depth | k_gpu_clear_stencil;
+            ds_clr.depth = 0.5f;
+            ds_clr.stencil = 0xABu;
+            gpu_cmd_begin_rendering(gpu, 0, 0u, ds_img, &ds_clr);
+            CHECK(gpu_rendering(gpu, 0, 0) == 1, "rendering active before mid-pass pack_depth_stencil");
+            CHECK(gpu_cmd_pack_depth_stencil(gpu, ds_img, packed_u24, 0u) == 1u,
+                  "mid-pass pack_depth_stencil succeeded");
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "mid-pass pack_depth_stencil ended active render pass");
+            gpu_cmd_end_rendering(gpu);
+            CHECK(gpu_rendering(gpu, 0, 0) == 0, "end_rendering after mid-pass pack_depth_stencil is safe/idempotent");
+
+            gpu_cmd_copy_image_to_buffer(gpu, copy_dst, 0u, 0u, 0, 0, k_w, k_h, rb_copy, 0u);
+            gpu_cmd_copy_image_to_buffer(gpu, scaled_dst, 0u, 0u, 0, 0, k_sw, k_sh, rb_scaled, 0u);
+            gpu_cmd_copy_image_to_buffer(gpu, pwl_dst, 0u, 0u, 0, 0, k_w, k_h, rb_pwl, 0u);
+            gpu_cmd_copy_image_to_buffer(gpu, packed_u24, 0u, 0u, 0, 0, k_w, k_h, rb_depth, 0u);
+            CHECK(gpu_frame_end(gpu, 1u) == k_gpu_ok, "mid-render-pass frame end");
+
+            log_state.capture = false;
+            CHECK(log_state.count == 0u, "mid-render-pass ops produced zero backend log errors");
+
+            const uint8_t *copy_out = (const uint8_t *)gpu_buffer_mapped(gpu, rb_copy);
+            const uint8_t *scaled_out = (const uint8_t *)gpu_buffer_mapped(gpu, rb_scaled);
+            const uint8_t *pwl_out = (const uint8_t *)gpu_buffer_mapped(gpu, rb_pwl);
+            const uint32_t *depth_out = (const uint32_t *)gpu_buffer_mapped(gpu, rb_depth);
+            CHECK(copy_out != 0 && scaled_out != 0 && pwl_out != 0 && depth_out != 0,
+                  "mid-render-pass readbacks mapped");
+
+            for (uint32_t i = 0u; i < k_w * k_h; i++) {
+                CHECK(copy_out[i * 4u + 0u] == 0u && copy_out[i * 4u + 1u] == 255u &&
+                      copy_out[i * 4u + 2u] == 0u && copy_out[i * 4u + 3u] == 255u,
+                      "mid-pass copy_image exact pixel readback");
+                CHECK(pwl_out[i * 4u + 0u] == 0u && u8_abs_diff(pwl_out[i * 4u + 1u], 128u) <= 1u &&
+                      u8_abs_diff(pwl_out[i * 4u + 2u], 192u) <= 1u && pwl_out[i * 4u + 3u] == 200u,
+                      "mid-pass convert_pwl exact pixel readback");
+                CHECK((depth_out[i] & 0xffu) == 0xABu && (depth_out[i] >> 8u) == 0x800000u,
+                      "mid-pass pack_depth_stencil exact readback");
+            }
+            for (uint32_t i = 0u; i < k_sw * k_sh; i++) {
+                CHECK(scaled_out[i * 4u + 0u] == 255u && scaled_out[i * 4u + 1u] == 0u &&
+                      scaled_out[i * 4u + 2u] == 255u && scaled_out[i * 4u + 3u] == 255u,
+                      "mid-pass scaled copy_image exact pixel readback");
+            }
+
+            printf("Mid-render-pass ops: copy=(%u,%u,%u,%u) scaled=(%u,%u,%u,%u) pwl=(%u,%u,%u,%u) depth=0x%08x\n",
+                   copy_out[0], copy_out[1], copy_out[2], copy_out[3],
+                   scaled_out[0], scaled_out[1], scaled_out[2], scaled_out[3],
+                   pwl_out[0], pwl_out[1], pwl_out[2], pwl_out[3],
+                   depth_out[0]);
+
+            gpu_buffer_destroy(gpu, rb_depth);
+            gpu_buffer_destroy(gpu, rb_pwl);
+            gpu_buffer_destroy(gpu, rb_scaled);
+            gpu_buffer_destroy(gpu, rb_copy);
+            gpu_image_destroy(gpu, packed_u24);
+            gpu_image_destroy(gpu, ds_img);
+            gpu_image_destroy(gpu, pwl_dst);
+            gpu_image_destroy(gpu, pwl_src);
+            gpu_image_destroy(gpu, scaled_dst);
+            gpu_image_destroy(gpu, copy_dst);
+            gpu_image_destroy(gpu, rt_copy_src);
         }
 
         metal_gpu_backend_destroy(gpu);
