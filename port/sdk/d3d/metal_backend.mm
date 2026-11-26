@@ -959,16 +959,23 @@ void end_active_encoder(s_metal_state *m)
     m->encoder_kind = k_encoder_none;
 }
 
+void end_render_pass_if_active(s_metal_state *m)
+{
+    if (m == 0 || m->rendering == 0u)
+        return;
+    end_active_encoder(m);
+    m->rendering = 0u;
+    m->rendering_width = 0u;
+    m->rendering_height = 0u;
+}
+
 id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char *caller)
 {
     if (m == 0 || m->recording == 0 || m->active_cb == nil) {
         log_text(m, "metal: %s called outside frame_begin / frame_end", caller);
         return nil;
     }
-    if (m->rendering != 0) {
-        log_text(m, "metal: %s called inside render pass", caller);
-        return nil;
-    }
+    end_render_pass_if_active(m);
     if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil)
         return m->compute_enc;
     end_active_encoder(m);
@@ -989,10 +996,7 @@ id<MTLBlitCommandEncoder> ensure_blit_encoder(s_metal_state *m, const char *call
         log_text(m, "metal: %s called outside frame_begin / frame_end", caller);
         return nil;
     }
-    if (m->rendering != 0) {
-        log_text(m, "metal: %s called inside render pass", caller);
-        return nil;
-    }
+    end_render_pass_if_active(m);
     if (m->encoder_kind == k_encoder_blit && m->blit_enc != nil)
         return m->blit_enc;
     end_active_encoder(m);
@@ -3658,10 +3662,8 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
     }
 
     @autoreleasepool {
-        if (m->rendering != 0)
-            end_active_encoder(m);
-        else
-            end_active_encoder(m);
+        end_render_pass_if_active(m);
+        end_active_encoder(m);
 
         if (color_count > GPU_MAX_COLOR_ATTACHMENTS)
             color_count = GPU_MAX_COLOR_ATTACHMENTS;
@@ -3764,10 +3766,7 @@ void op_cmd_end_rendering(s_gpu_backend *gpu)
     if (m == 0 || m->rendering == 0u)
         return;
     @autoreleasepool {
-        end_active_encoder(m);
-        m->rendering = 0u;
-        m->rendering_width = 0u;
-        m->rendering_height = 0u;
+        end_render_pass_if_active(m);
     }
 }
 
@@ -3880,10 +3879,11 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source, int32_t source_x
             return;
         }
 
-        if (m->recording == 0 || m->active_cb == nil || m->rendering != 0) {
-            log_text(m, "metal: scaled cmd_copy_image called in invalid state");
+        if (m->recording == 0 || m->active_cb == nil) {
+            log_text(m, "metal: scaled cmd_copy_image called outside frame_begin / frame_end");
             return;
         }
+        end_render_pass_if_active(m);
         end_active_encoder(m);
         if (!ensure_blit_pipeline(m, destination->pixel_format))
             return;
@@ -4832,12 +4832,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
     }
 
     @autoreleasepool {
-        if (m->rendering != 0) {
-            end_active_encoder(m);
-            m->rendering = 0u;
-            m->rendering_width = 0u;
-            m->rendering_height = 0u;
-        }
+        end_render_pass_if_active(m);
 
         s_gpu_image *src = target->color;
         s_gpu_image *dst = m->swapchain_image;
