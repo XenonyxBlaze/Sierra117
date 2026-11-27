@@ -12,6 +12,7 @@
 #include <SDL3/SDL.h>
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -462,6 +463,18 @@ static int window_disabled_by_env(void)
     return 0;
 }
 
+static void restore_default_signal(int sig)
+{
+    struct sigaction sa;
+    if (sigaction(sig, 0, &sa) == 0 && sa.sa_handler != SIG_IGN && sa.sa_handler != SIG_DFL) {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        (void)sigaction(sig, &dfl, 0);
+    }
+}
+
 int port_window_system(void)
 {
     port_sdl3_window *win = __atomic_load_n(&g_win, __ATOMIC_ACQUIRE);
@@ -476,6 +489,11 @@ int port_window_open(const char *title, unsigned int width, unsigned int height)
         return 1;
     }
     if (window_disabled_by_env()) {
+        (void)SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+        if ((SDL_WasInit(SDL_INIT_EVENTS) & SDL_INIT_EVENTS) != 0) {
+            restore_default_signal(SIGTERM);
+            restore_default_signal(SIGINT);
+        }
         port_window_input_unlock();
         return 0;
     }

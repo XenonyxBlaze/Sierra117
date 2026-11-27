@@ -60,8 +60,11 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
 {
     if (width == 0 || height == 0)
         return 0;
-    if (!hidden && sdl3_headless_env())
+    const int headless = sdl3_headless_env();
+    if (!hidden && headless)
         return 0;
+    if (headless)
+        (void)SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 
     int owns_video = 0;
     if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
