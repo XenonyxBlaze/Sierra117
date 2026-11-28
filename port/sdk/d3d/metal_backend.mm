@@ -57,6 +57,7 @@ struct s_gpu_image {
     uint32_t swizzled_swizzle;
     s_gpu_image_desc desc;
     MTLPixelFormat pixel_format;
+    bool packed16_rgba8;
 };
 
 struct s_metal_shader_func {
@@ -511,10 +512,73 @@ MTLSamplerBorderColor mtl_border_color(uint32_t border)
     }
 }
 
+static bool format_is_packed16(uint32_t fmt)
+{
+    return fmt == k_gpu_format_b4g4r4a4_unorm_pack16 || fmt == k_gpu_format_b5g6r5_unorm_pack16 ||
+           fmt == k_gpu_format_a1r5g5b5_unorm_pack16;
+}
+
+static bool device_supports_packed16(id<MTLDevice> dev)
+{
+    return dev != nil && [dev supportsFamily:MTLGPUFamilyApple1];
+}
+
+static void unpack_packed16_to_rgba8(uint32_t fmt, const uint16_t *src, uint32_t src_row_texels,
+                                     uint32_t src_slice_rows, uint8_t *dst, uint32_t w, uint32_t h, uint32_t d)
+{
+    for (uint32_t z = 0u; z < d; z++) {
+        const uint16_t *src_slice = src + (size_t)z * src_slice_rows * src_row_texels;
+        uint8_t *dst_slice = dst + (size_t)z * w * h * 4u;
+        for (uint32_t y = 0u; y < h; y++) {
+            const uint16_t *row = src_slice + (size_t)y * src_row_texels;
+            uint8_t *out = dst_slice + (size_t)y * w * 4u;
+            if (fmt == k_gpu_format_b4g4r4a4_unorm_pack16) {
+                for (uint32_t x = 0u; x < w; x++) {
+                    const uint16_t v = row[x];
+                    const uint8_t b = (uint8_t)((v >> 12) & 0xFu);
+                    const uint8_t g = (uint8_t)((v >> 8) & 0xFu);
+                    const uint8_t r = (uint8_t)((v >> 4) & 0xFu);
+                    const uint8_t a = (uint8_t)(v & 0xFu);
+                    out[x * 4u + 0u] = (uint8_t)(r * 17u);
+                    out[x * 4u + 1u] = (uint8_t)(g * 17u);
+                    out[x * 4u + 2u] = (uint8_t)(b * 17u);
+                    out[x * 4u + 3u] = (uint8_t)(a * 17u);
+                }
+            } else if (fmt == k_gpu_format_b5g6r5_unorm_pack16) {
+                for (uint32_t x = 0u; x < w; x++) {
+                    const uint16_t v = row[x];
+                    const uint8_t b = (uint8_t)((v >> 11) & 0x1Fu);
+                    const uint8_t g = (uint8_t)((v >> 5) & 0x3Fu);
+                    const uint8_t r = (uint8_t)(v & 0x1Fu);
+                    out[x * 4u + 0u] = (uint8_t)((r << 3) | (r >> 2));
+                    out[x * 4u + 1u] = (uint8_t)((g << 2) | (g >> 4));
+                    out[x * 4u + 2u] = (uint8_t)((b << 3) | (b >> 2));
+                    out[x * 4u + 3u] = 255u;
+                }
+            } else {
+                // k_gpu_format_a1r5g5b5_unorm_pack16
+                for (uint32_t x = 0u; x < w; x++) {
+                    const uint16_t v = row[x];
+                    const uint8_t a = (v >> 15) ? 255u : 0u;
+                    const uint8_t r = (uint8_t)((v >> 10) & 0x1Fu);
+                    const uint8_t g = (uint8_t)((v >> 5) & 0x1Fu);
+                    const uint8_t b = (uint8_t)(v & 0x1Fu);
+                    out[x * 4u + 0u] = (uint8_t)((r << 3) | (r >> 2));
+                    out[x * 4u + 1u] = (uint8_t)((g << 3) | (g >> 2));
+                    out[x * 4u + 2u] = (uint8_t)((b << 3) | (b >> 2));
+                    out[x * 4u + 3u] = a;
+                }
+            }
+        }
+    }
+}
+
 MTLPixelFormat resolve_pixel_format(id<MTLDevice> dev, uint32_t format)
 {
     if (format >= k_gpu_format_count)
         return MTLPixelFormatInvalid;
+    if (format_is_packed16(format) && !device_supports_packed16(dev))
+        return MTLPixelFormatRGBA8Unorm;
     MTLPixelFormat mtl_fmt = k_mtl_formats[format];
     if (mtl_fmt == MTLPixelFormatInvalid)
         return MTLPixelFormatInvalid;
@@ -1596,6 +1660,7 @@ s_gpu_image *op_image_create(s_gpu_backend *gpu, const struct s_gpu_image_desc *
         img->texture = tex;
         img->desc = norm;
         img->pixel_format = mtl_fmt;
+        img->packed16_rgba8 = format_is_packed16(norm.format) && !device_supports_packed16(m->device);
 
         const NSUInteger slices = image_slice_count(img);
         if (norm.swizzle != 0u) {
@@ -2702,6 +2767,65 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
     }
 
     @autoreleasepool {
+        if (image->packed16_rgba8) {
+            id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (cb == nil || blit == nil)
+                return k_gpu_error;
+            std::vector<id<MTLBuffer>> temp_bufs;
+            temp_bufs.reserve(region_count);
+            for (uint32_t i = 0u; i < region_count; i++) {
+                const s_gpu_image_region &r = regions[i];
+                const uint32_t w = r.width > 0u ? r.width : 1u;
+                const uint32_t h = r.height > 0u ? r.height : 1u;
+                const uint32_t d = r.depth > 0u ? r.depth : 1u;
+                const NSUInteger row_bytes = r.row_pitch > 0u ? (NSUInteger)r.row_pitch : (NSUInteger)w * 2u;
+                const NSUInteger slice_bytes = r.slice_pitch > 0u ? (NSUInteger)r.slice_pitch
+                                                                  : (NSUInteger)h * row_bytes;
+                const uint32_t src_row_texels = (uint32_t)(row_bytes / 2u);
+                const uint32_t src_slice_rows = row_bytes > 0u ? (uint32_t)(slice_bytes / row_bytes) : h;
+                const uint32_t layers = r.layer_count > 0u ? r.layer_count : 1u;
+                const NSUInteger dst_row_bytes = (NSUInteger)w * 4u;
+                const NSUInteger dst_slice_bytes = dst_row_bytes * h;
+                const NSUInteger dst_layer_bytes = dst_slice_bytes * d;
+                const NSUInteger total_dst = dst_layer_bytes * layers;
+                id<MTLBuffer> staging = [m->device newBufferWithLength:total_dst options:MTLResourceStorageModeShared];
+                if (staging == nil) {
+                    [blit endEncoding];
+                    return k_gpu_out_of_memory;
+                }
+                temp_bufs.push_back(staging);
+                uint8_t *dst_ptr = (uint8_t *)staging.contents;
+                for (uint32_t l = 0u; l < layers; l++) {
+                    const NSUInteger src_off = (NSUInteger)r.offset + (NSUInteger)l * slice_bytes * d;
+                    if (src_off + (NSUInteger)src_slice_rows * row_bytes * (d > 0u ? d - 1u : 0u) +
+                            (NSUInteger)(h - 1u) * row_bytes + (NSUInteger)w * 2u >
+                        (NSUInteger)size) {
+                        [blit endEncoding];
+                        return k_gpu_error;
+                    }
+                    unpack_packed16_to_rgba8(image->desc.format,
+                                             (const uint16_t *)((const uint8_t *)data + src_off),
+                                             src_row_texels, src_slice_rows,
+                                             dst_ptr + (NSUInteger)l * dst_layer_bytes, w, h, d);
+                    [blit copyFromBuffer:staging
+                            sourceOffset:(NSUInteger)l * dst_layer_bytes
+                       sourceBytesPerRow:dst_row_bytes
+                     sourceBytesPerImage:dst_slice_bytes
+                              sourceSize:MTLSizeMake(w, h, d)
+                               toTexture:image->texture
+                        destinationSlice:r.base_layer + l
+                        destinationLevel:r.mip_level
+                       destinationOrigin:MTLOriginMake(0, 0, 0)];
+                }
+            }
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            m->stats.immediate_submits++;
+            return cb.error != nil ? k_gpu_error : k_gpu_ok;
+        }
+
         id<MTLBuffer> staging = [m->device newBufferWithBytes:data length:size options:MTLResourceStorageModeShared];
         if (staging == nil)
             return k_gpu_out_of_memory;
@@ -4286,6 +4410,55 @@ void op_cmd_copy_buffer_to_image(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint3
     if (m == 0 || buffer == 0 || buffer->buffer == nil || image == 0 || image->texture == nil || width == 0u ||
         height == 0u)
         return;
+
+    if (image->packed16_rgba8) {
+        if (buffer->mapped == 0) {
+            static bool warned_unmapped = false;
+            if (!warned_unmapped) {
+                warned_unmapped = true;
+                log_text(m, "metal: cmd_copy_buffer_to_image packed16 fallback requires mapped source buffer");
+            }
+            return;
+        }
+        const uint32_t src_row_texels = row_length != 0u ? row_length : width;
+        const size_t src_need =
+            (size_t)offset + (size_t)(height - 1u) * src_row_texels * 2u + (size_t)width * 2u;
+        if (src_need > (size_t)buffer->size) {
+            log_text(m, "metal: cmd_copy_buffer_to_image packed16 source out of bounds (%zu > %u)",
+                     src_need, buffer->size);
+            return;
+        }
+        const NSUInteger dst_row_bytes = (NSUInteger)width * 4u;
+        const NSUInteger dst_img_bytes = dst_row_bytes * height;
+        @autoreleasepool {
+            id<MTLBuffer> staging =
+                [m->device newBufferWithLength:dst_img_bytes options:MTLResourceStorageModeShared];
+            if (staging == nil) {
+                log_text(m, "metal: cmd_copy_buffer_to_image packed16 staging allocation failed (%lu bytes)",
+                         (unsigned long)dst_img_bytes);
+                return;
+            }
+            unpack_packed16_to_rgba8(image->desc.format,
+                                     (const uint16_t *)((const uint8_t *)buffer->mapped + offset),
+                                     src_row_texels, height, (uint8_t *)staging.contents, width, height, 1u);
+            id<MTLBlitCommandEncoder> blit = ensure_blit_encoder(m, "cmd_copy_buffer_to_image");
+            if (blit == nil)
+                return;
+            [blit copyFromBuffer:staging
+                    sourceOffset:0
+               sourceBytesPerRow:dst_row_bytes
+             sourceBytesPerImage:dst_img_bytes
+                      sourceSize:MTLSizeMake(width, height, 1)
+                       toTexture:image->texture
+                destinationSlice:0
+                destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [m->active_cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                (void)staging;
+            }];
+        }
+        return;
+    }
 
     uint32_t bw = 1u, bh = 1u, bpb = 0u;
     if (!format_block_info(image->desc.format, &bw, &bh, &bpb)) {
