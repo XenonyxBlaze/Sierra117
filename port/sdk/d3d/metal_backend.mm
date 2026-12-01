@@ -24,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <new>
@@ -33,6 +34,7 @@
 #include <stdlib.h>
 #include <string>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -669,6 +671,11 @@ struct s_metal_state {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLBinaryArchive> binary_archive;
+    std::string binary_archive_path;
+    std::string binary_archive_cache_tmp_path;
+    bool binary_archive_dirty;
+    uint32_t binary_archive_pending_adds;
+    uint32_t binary_archive_quiet_frames;
     gpu_log_function log;
     void *log_context;
     gpu_checkpoint_describe_function checkpoint_describe;
@@ -892,6 +899,9 @@ void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_crea
     caps->tessellation = 0u;                   // Phase 3A VS grid; Phase 4 enables hardware patches
     caps->full_draw_index = 1u;
     caps->sampler_mirror_clamp_to_edge = [dev supportsFamily:MTLGPUFamilyMac2] ? 1u : 0u;
+    // caps->pipeline_library is the VK_EXT_graphics_pipeline_library 4-part VkPipeline
+    // split-linking API (op_pipeline_library_* / op_pipeline_link*), not MTLBinaryArchive.
+    // Keep pipeline_library=0 on Metal and persist compiled PSOs internally via MTLBinaryArchive.
     caps->pipeline_library = 0u;
     caps->pipeline_library_fast_link = 0u;
 
@@ -919,6 +929,208 @@ struct s_metal_mutex_guard {
     s_metal_mutex_guard(const s_metal_mutex_guard &) = delete;
     s_metal_mutex_guard &operator=(const s_metal_mutex_guard &) = delete;
 };
+
+// ---- MTLBinaryArchive persistence helpers ----
+
+const uint32_t k_binary_archive_bulk_flush_adds = 64u;
+const uint32_t k_binary_archive_frame_flush_adds = 16u;
+const uint32_t k_binary_archive_quiet_frames = 30u;
+
+bool is_pipeline_cache_enabled()
+{
+    const char *env = getenv("HALO3_PIPELINE_CACHE");
+    return env == 0 || strcmp(env, "0") != 0;
+}
+
+std::string resolve_binary_archive_path(bool *out_explicit_env)
+{
+    if (out_explicit_env != 0)
+        *out_explicit_env = false;
+    if (!is_pipeline_cache_enabled())
+        return std::string();
+
+    const char *archive_env = getenv("HALO3_METAL_ARCHIVE");
+    if (archive_env != 0 && archive_env[0] != '\0') {
+        if (out_explicit_env != 0)
+            *out_explicit_env = true;
+        return std::string(archive_env);
+    }
+
+    const char *data_env = getenv("HALO3_DATA");
+    if (data_env != 0 && data_env[0] != '\0') {
+        std::string base(data_env);
+        while (!base.empty() && base.back() == '/')
+            base.pop_back();
+        if (!base.empty())
+            return base + "/metal_pso.metallib";
+    }
+
+    const char *home = getenv("HOME");
+    if (home != 0 && home[0] != '\0') {
+        std::string base(home);
+        while (!base.empty() && base.back() == '/')
+            base.pop_back();
+        if (!base.empty())
+            return base + "/Library/Application Support/halo3/metal_pso.metallib";
+    }
+
+    return std::string();
+}
+
+// Caller must hold m->compiler_mutex.
+bool persist_binary_archive_locked(s_metal_state *m)
+{
+    if (m == 0 || m->binary_archive == nil || m->binary_archive_path.empty() ||
+        !__atomic_load_n(&m->binary_archive_dirty, __ATOMIC_RELAXED))
+        return false;
+
+    if (@available(macOS 11.0, *)) {
+        @autoreleasepool {
+            NSString *dstPath = [NSString stringWithUTF8String:m->binary_archive_path.c_str()];
+            if (dstPath == nil || dstPath.length == 0u)
+                return false;
+
+            NSString *parentDir = [dstPath stringByDeletingLastPathComponent];
+            if (parentDir != nil && parentDir.length > 0u) {
+                NSError *dirErr = nil;
+                if (![[NSFileManager defaultManager] createDirectoryAtPath:parentDir
+                                               withIntermediateDirectories:YES
+                                                                attributes:nil
+                                                                     error:&dirErr]) {
+                    log_text(m, "metal: cannot create archive directory '%s': %s",
+                             parentDir.UTF8String,
+                             dirErr != nil ? dirErr.localizedDescription.UTF8String : "unknown error");
+                    return false;
+                }
+            }
+
+            // Serialize to a sibling temp file and rename() atomically so SIGTERM or a crash
+            // cannot truncate or corrupt an existing archive on disk.
+            std::string tmpStr = m->binary_archive_path + ".tmp." + std::to_string((unsigned long)getpid());
+            NSString *tmpPath = [NSString stringWithUTF8String:tmpStr.c_str()];
+            if (tmpPath == nil)
+                return false;
+            NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+            NSError *serErr = nil;
+            BOOL ok = [m->binary_archive serializeToURL:tmpUrl error:&serErr];
+            if (!ok) {
+                unlink(tmpStr.c_str());
+                log_text(m, "metal: binary archive serializeToURL error for '%s': %s",
+                         m->binary_archive_path.c_str(),
+                         serErr != nil ? serErr.localizedDescription.UTF8String : "unknown error");
+                return false;
+            }
+            if (rename(tmpStr.c_str(), m->binary_archive_path.c_str()) != 0) {
+                const int err_no = errno;
+                unlink(tmpStr.c_str());
+                log_text(m, "metal: binary archive rename '%s' -> '%s' errno=%d",
+                         tmpStr.c_str(), m->binary_archive_path.c_str(), err_no);
+                return false;
+            }
+            // Rebind m->binary_archive to the permanent path: Apple's MTLBinaryArchive tracks
+            // the URL of its previous serializeToURL target and fails subsequent serializations
+            // if that temporary URL is renamed away or unlinked.
+            MTLBinaryArchiveDescriptor *reopenBad = [[MTLBinaryArchiveDescriptor alloc] init];
+            reopenBad.url = [NSURL fileURLWithPath:dstPath];
+            id<MTLBinaryArchive> reopened = [m->device newBinaryArchiveWithDescriptor:reopenBad error:nil];
+            if (reopened != nil)
+                m->binary_archive = reopened;
+            __atomic_store_n(&m->binary_archive_dirty, false, __ATOMIC_RELEASE);
+            m->binary_archive_pending_adds = 0u;
+            m->binary_archive_quiet_frames = 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool persist_binary_archive(s_metal_state *m)
+{
+    if (m == 0 || m->binary_archive == nil || m->binary_archive_path.empty() ||
+        !__atomic_load_n(&m->binary_archive_dirty, __ATOMIC_RELAXED))
+        return false;
+    s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+    return persist_binary_archive_locked(m);
+}
+
+void init_binary_archive(s_metal_state *m, id<MTLDevice> dev, const struct s_gpu_backend_create_info *info)
+{
+    if (m == 0 || dev == nil)
+        return;
+    if (@available(macOS 11.0, *)) {
+        bool explicit_env = false;
+        m->binary_archive_path = resolve_binary_archive_path(&explicit_env);
+        __atomic_store_n(&m->binary_archive_dirty, false, __ATOMIC_RELAXED);
+        m->binary_archive_pending_adds = 0u;
+        m->binary_archive_quiet_frames = 0u;
+
+        struct stat st = {};
+        const bool disk_exists = !m->binary_archive_path.empty() &&
+                                 stat(m->binary_archive_path.c_str(), &st) == 0 &&
+                                 S_ISREG(st.st_mode) && st.st_size > 0;
+        const bool has_mem = (info != 0 && info->pipeline_cache_data != 0 && info->pipeline_cache_size > 0u);
+
+        auto try_load_file = [&]() -> id<MTLBinaryArchive> {
+            if (!disk_exists)
+                return nil;
+            NSString *pathStr = [NSString stringWithUTF8String:m->binary_archive_path.c_str()];
+            if (pathStr == nil)
+                return nil;
+            MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
+            bad.url = [NSURL fileURLWithPath:pathStr];
+            NSError *err = nil;
+            id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:bad error:&err];
+            if (arch == nil) {
+                log_text(m, "metal: ignoring unreadable binary archive '%s' (%s); starting fresh",
+                         m->binary_archive_path.c_str(),
+                         err != nil ? err.localizedDescription.UTF8String : "unknown error");
+                return nil;
+            }
+            log_text(m, "metal: loaded binary archive (%lld bytes) from %s",
+                     (long long)st.st_size, m->binary_archive_path.c_str());
+            return arch;
+        };
+
+        auto try_load_mem = [&]() -> id<MTLBinaryArchive> {
+            if (!has_mem)
+                return nil;
+            NSString *tmpPath = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_mtl_init_%d_%p.bin",
+                                                                          (int)getpid(), (void *)m]];
+            NSURL *url = [NSURL fileURLWithPath:tmpPath];
+            NSData *blob = [NSData dataWithBytes:info->pipeline_cache_data length:info->pipeline_cache_size];
+            id<MTLBinaryArchive> arch = nil;
+            if ([blob writeToURL:url atomically:YES]) {
+                MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
+                bad.url = url;
+                arch = [dev newBinaryArchiveWithDescriptor:bad error:nil];
+                [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            }
+            return arch;
+        };
+
+        // Prefer HALO3_METAL_ARCHIVE when explicitly set, or disk archive if it is at least as
+        // large as info->pipeline_cache_data (e.g., periodic flush after a SIGTERM shutdown).
+        const bool prefer_disk = disk_exists &&
+                                 (explicit_env || !has_mem ||
+                                  (uint64_t)st.st_size >= (uint64_t)info->pipeline_cache_size);
+        if (prefer_disk) {
+            m->binary_archive = try_load_file();
+            if (m->binary_archive == nil && has_mem)
+                m->binary_archive = try_load_mem();
+        } else if (has_mem) {
+            m->binary_archive = try_load_mem();
+            if (m->binary_archive == nil && disk_exists)
+                m->binary_archive = try_load_file();
+        }
+
+        if (m->binary_archive == nil) {
+            MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
+            bad.url = nil;
+            m->binary_archive = [dev newBinaryArchiveWithDescriptor:bad error:nil];
+        }
+    }
+}
 
 void track_live_buffer(s_metal_state *m, s_gpu_buffer *buf)
 {
@@ -1188,7 +1400,12 @@ void op_destroy(s_gpu_backend *gpu)
             m->swapchain_active = false;
             m->drawable_presented = false;
             m->present_pending = false;
+            persist_binary_archive(m);
             m->binary_archive = nil;
+            if (!m->binary_archive_cache_tmp_path.empty()) {
+                unlink(m->binary_archive_cache_tmp_path.c_str());
+                m->binary_archive_cache_tmp_path.clear();
+            }
             m->blit_pso = nil;
             m->blit_sampler = nil;
             m->blit_vs = nil;
@@ -1237,18 +1454,39 @@ gpu_result op_get_pipeline_cache(s_gpu_backend *gpu, void *data, size_t *size)
     }
     @autoreleasepool {
         if (@available(macOS 11.0, *)) {
-            NSString *tmpPath = [NSTemporaryDirectory()
-                stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_mtl_archive_%p.bin", (void *)m]];
-            NSURL *url = [NSURL fileURLWithPath:tmpPath];
-            NSError *err = nil;
-            BOOL ok = [m->binary_archive serializeToURL:url error:&err];
-            if (!ok) {
-                [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-                *size = 0;
-                return k_gpu_error;
+            s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+            NSData *blob = nil;
+            if (!m->binary_archive_path.empty()) {
+                if (__atomic_load_n(&m->binary_archive_dirty, __ATOMIC_RELAXED))
+                    persist_binary_archive_locked(m);
+                NSString *diskPath = [NSString stringWithUTF8String:m->binary_archive_path.c_str()];
+                if (diskPath != nil && [[NSFileManager defaultManager] fileExistsAtPath:diskPath])
+                    blob = [NSData dataWithContentsOfFile:diskPath];
             }
-            NSData *blob = [NSData dataWithContentsOfURL:url];
-            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            if (blob == nil) {
+                if (m->binary_archive_cache_tmp_path.empty()) {
+                    NSString *tmpPath = [NSTemporaryDirectory()
+                        stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_mtl_archive_%d_%p.bin",
+                                                                                  (int)getpid(), (void *)m]];
+                    if (tmpPath != nil)
+                        m->binary_archive_cache_tmp_path = tmpPath.UTF8String;
+                }
+                if (m->binary_archive_cache_tmp_path.empty()) {
+                    *size = 0;
+                    return k_gpu_error;
+                }
+                NSString *tmpPath = [NSString stringWithUTF8String:m->binary_archive_cache_tmp_path.c_str()];
+                NSURL *url = [NSURL fileURLWithPath:tmpPath];
+                NSError *err = nil;
+                BOOL ok = [m->binary_archive serializeToURL:url error:&err];
+                if (!ok) {
+                    log_text(m, "metal: op_get_pipeline_cache serializeToURL failed: %s",
+                             err != nil ? err.localizedDescription.UTF8String : "unknown error");
+                    *size = 0;
+                    return k_gpu_error;
+                }
+                blob = [NSData dataWithContentsOfURL:url];
+            }
             if (blob == nil) {
                 *size = 0;
                 return k_gpu_error;
@@ -2014,18 +2252,15 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
     if (m->binary_archive != nil) {
         if (@available(macOS 11.0, *)) {
             rpd.binaryArchives = @[ m->binary_archive ];
-            [m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:nil];
         }
     }
     NSError *err = nil;
+    id<MTLRenderPipelineState> pso = nil;
     for (uint32_t attempt = 0u; attempt < 3u; attempt++) {
         err = nil;
-        id<MTLRenderPipelineState> pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (pso != nil) {
-            if (out_err != 0)
-                *out_err = nil;
-            return pso;
-        }
+        pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (pso != nil)
+            break;
         if (!is_xpc_interrupted_error(err) || attempt == 2u)
             break;
         log_text(m,
@@ -2033,6 +2268,23 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
                  "retrying after 50ms",
                  attempt + 1u);
         usleep(50000);
+    }
+    if (pso != nil) {
+        if (m->binary_archive != nil) {
+            if (@available(macOS 11.0, *)) {
+                NSError *add_err = nil;
+                if ([m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:&add_err]) {
+                    __atomic_store_n(&m->binary_archive_dirty, true, __ATOMIC_RELEASE);
+                    m->binary_archive_quiet_frames = 0u;
+                    m->binary_archive_pending_adds++;
+                    if (m->binary_archive_pending_adds >= k_binary_archive_bulk_flush_adds)
+                        persist_binary_archive_locked(m);
+                }
+            }
+        }
+        if (out_err != 0)
+            *out_err = nil;
+        return pso;
     }
     if (out_err != 0)
         *out_err = err;
@@ -2046,21 +2298,18 @@ id<MTLComputePipelineState> create_compute_pso_locked(s_metal_state *m, MTLCompu
     if (m->binary_archive != nil) {
         if (@available(macOS 11.0, *)) {
             cpd.binaryArchives = @[ m->binary_archive ];
-            [m->binary_archive addComputePipelineFunctionsWithDescriptor:cpd error:nil];
         }
     }
     NSError *err = nil;
+    id<MTLComputePipelineState> cpso = nil;
     for (uint32_t attempt = 0u; attempt < 3u; attempt++) {
         err = nil;
-        id<MTLComputePipelineState> cpso = [m->device newComputePipelineStateWithDescriptor:cpd
-                                                                                    options:MTLPipelineOptionNone
-                                                                                 reflection:nil
-                                                                                      error:&err];
-        if (cpso != nil) {
-            if (out_err != 0)
-                *out_err = nil;
-            return cpso;
-        }
+        cpso = [m->device newComputePipelineStateWithDescriptor:cpd
+                                                      options:MTLPipelineOptionNone
+                                                   reflection:nil
+                                                        error:&err];
+        if (cpso != nil)
+            break;
         if (!is_xpc_interrupted_error(err) || attempt == 2u)
             break;
         log_text(m,
@@ -2068,6 +2317,23 @@ id<MTLComputePipelineState> create_compute_pso_locked(s_metal_state *m, MTLCompu
                  "retrying after 50ms",
                  attempt + 1u);
         usleep(50000);
+    }
+    if (cpso != nil) {
+        if (m->binary_archive != nil) {
+            if (@available(macOS 11.0, *)) {
+                NSError *add_err = nil;
+                if ([m->binary_archive addComputePipelineFunctionsWithDescriptor:cpd error:&add_err]) {
+                    __atomic_store_n(&m->binary_archive_dirty, true, __ATOMIC_RELEASE);
+                    m->binary_archive_quiet_frames = 0u;
+                    m->binary_archive_pending_adds++;
+                    if (m->binary_archive_pending_adds >= k_binary_archive_bulk_flush_adds)
+                        persist_binary_archive_locked(m);
+                }
+            }
+        }
+        if (out_err != 0)
+            *out_err = nil;
+        return cpso;
     }
     if (out_err != 0)
         *out_err = err;
@@ -3268,6 +3534,8 @@ uint32_t op_pipeline_vertex_streams(const s_gpu_backend *gpu, const s_gpu_pipeli
     return pipeline != 0 ? pipeline->vertex_streams : 0u;
 }
 
+// VK_EXT_graphics_pipeline_library 4-part split-linking stubs (unused on Metal;
+// caps->pipeline_library == 0u, PSOs are cached internally via MTLBinaryArchive).
 gpu_pipeline_handle op_pipeline_library_vertex_input(s_gpu_backend *gpu, const struct s_gpu_graphics_state *state,
                                                      uint32_t patch_control_points)
 {
@@ -3598,6 +3866,16 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
             log_text(m, "metal: command buffer execution failed: %s",
                      cb.error.localizedDescription.UTF8String);
             return k_gpu_error;
+        }
+        if (__atomic_load_n(&m->binary_archive_dirty, __ATOMIC_RELAXED) && !m->binary_archive_path.empty()) {
+            s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+            if (m->binary_archive_dirty) {
+                m->binary_archive_quiet_frames++;
+                if (m->binary_archive_pending_adds >= k_binary_archive_frame_flush_adds ||
+                    m->binary_archive_quiet_frames >= k_binary_archive_quiet_frames) {
+                    persist_binary_archive_locked(m);
+                }
+            }
         }
         return k_gpu_ok;
     }
@@ -5310,24 +5588,7 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
             return k_gpu_error;
         }
         m->queue = queue;
-        if (@available(macOS 11.0, *)) {
-            MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
-            if (info != 0 && info->pipeline_cache_data != 0 && info->pipeline_cache_size > 0u) {
-                NSString *tmpPath = [NSTemporaryDirectory()
-                    stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_mtl_init_%p.bin", (void *)m]];
-                NSURL *url = [NSURL fileURLWithPath:tmpPath];
-                NSData *blob = [NSData dataWithBytes:info->pipeline_cache_data length:info->pipeline_cache_size];
-                if ([blob writeToURL:url atomically:YES]) {
-                    bad.url = url;
-                    m->binary_archive = [dev newBinaryArchiveWithDescriptor:bad error:nil];
-                    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-                }
-            }
-            if (m->binary_archive == nil) {
-                bad.url = nil;
-                m->binary_archive = [dev newBinaryArchiveWithDescriptor:bad error:nil];
-            }
-        }
+        init_binary_archive(m, dev, info);
         m->frame_count = info != 0 && info->frames_in_flight > 0u ? info->frames_in_flight : 2u;
         if (m->frame_count > GPU_FRAMES_MAX)
             m->frame_count = GPU_FRAMES_MAX;
