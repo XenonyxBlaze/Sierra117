@@ -1015,9 +1015,14 @@ bool persist_binary_archive_locked(s_metal_state *m)
             BOOL ok = [m->binary_archive serializeToURL:tmpUrl error:&serErr];
             if (!ok) {
                 unlink(tmpStr.c_str());
-                log_text(m, "metal: binary archive serializeToURL error for '%s': %s",
-                         m->binary_archive_path.c_str(),
-                         serErr != nil ? serErr.localizedDescription.UTF8String : "unknown error");
+                __atomic_store_n(&m->binary_archive_dirty, false, __ATOMIC_RELEASE);
+                m->binary_archive_pending_adds = 0u;
+                m->binary_archive_quiet_frames = 0u;
+                const char *errStr = serErr != nil ? serErr.localizedDescription.UTF8String : "unknown error";
+                if (strstr(errStr, "Nothing to serialize") == 0) {
+                    log_text(m, "metal: binary archive serializeToURL error for '%s': %s",
+                             m->binary_archive_path.c_str(), errStr);
+                }
                 return false;
             }
             if (rename(tmpStr.c_str(), m->binary_archive_path.c_str()) != 0) {
@@ -2270,7 +2275,7 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
         usleep(50000);
     }
     if (pso != nil) {
-        if (m->binary_archive != nil) {
+        if (m->binary_archive != nil && rpd.fragmentFunction != nil) {
             if (@available(macOS 11.0, *)) {
                 NSError *add_err = nil;
                 if ([m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:&add_err]) {
