@@ -4,6 +4,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_metal.h>
 
+#include <dispatch/dispatch.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +28,14 @@ struct port_sdl3_window {
 
 static int g_sdl3_video_owners = 0;
 
+static void sdl3_run_on_main_sync(void (*fn)(void *), void *ctx)
+{
+    if (pthread_main_np() != 0)
+        fn(ctx);
+    else
+        dispatch_sync_f(dispatch_get_main_queue(), ctx, fn);
+}
+
 static int sdl3_headless_env(void)
 {
     const char *headless = getenv("HALO3_HEADLESS");
@@ -37,8 +47,8 @@ static void sdl3_refresh_extent(port_sdl3_window *win, int bump_revision)
     int lw = 0;
     int lh = 0;
     if (SDL_GetWindowSize(win->window, &lw, &lh) && lw > 0 && lh > 0) {
-        win->logical_width = (unsigned int)lw;
-        win->logical_height = (unsigned int)lh;
+        __atomic_store_n(&win->logical_width, (unsigned int)lw, __ATOMIC_RELAXED);
+        __atomic_store_n(&win->logical_height, (unsigned int)lh, __ATOMIC_RELAXED);
     }
 
     int pw = 0;
@@ -48,28 +58,40 @@ static void sdl3_refresh_extent(port_sdl3_window *win, int bump_revision)
         ph = lh;
     }
     if (pw > 0 && ph > 0) {
-        if (bump_revision && ((unsigned int)pw != win->width || (unsigned int)ph != win->height))
-            win->revision++;
-        win->width = (unsigned int)pw;
-        win->height = (unsigned int)ph;
+        const unsigned int cur_w = __atomic_load_n(&win->width, __ATOMIC_RELAXED);
+        const unsigned int cur_h = __atomic_load_n(&win->height, __ATOMIC_RELAXED);
+        if (bump_revision && ((unsigned int)pw != cur_w || (unsigned int)ph != cur_h))
+            __atomic_add_fetch(&win->revision, 1ul, __ATOMIC_RELEASE);
+        __atomic_store_n(&win->width, (unsigned int)pw, __ATOMIC_RELAXED);
+        __atomic_store_n(&win->height, (unsigned int)ph, __ATOMIC_RELAXED);
     }
 }
 
-static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned int width, unsigned int height,
-                                                      int resizable, int hidden)
+typedef struct {
+    const char *title;
+    unsigned int width;
+    unsigned int height;
+    int resizable;
+    int hidden;
+    port_sdl3_window *result;
+} sdl3_create_ctx;
+
+static void sdl3_window_create_on_main(void *raw)
 {
-    if (width == 0 || height == 0)
-        return 0;
+    sdl3_create_ctx *ctx = (sdl3_create_ctx *)raw;
+    ctx->result = 0;
+    if (ctx->width == 0 || ctx->height == 0)
+        return;
     const int headless = sdl3_headless_env();
-    if (!hidden && headless)
-        return 0;
+    if (!ctx->hidden && headless)
+        return;
     if (headless)
         (void)SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 
     int owns_video = 0;
     if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
-            return 0;
+            return;
         owns_video = 1;
         g_sdl3_video_owners++;
     } else if (g_sdl3_video_owners > 0) {
@@ -78,16 +100,17 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
     }
 
     SDL_WindowFlags flags = SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (resizable)
+    if (ctx->resizable)
         flags |= SDL_WINDOW_RESIZABLE;
-    if (hidden)
+    if (ctx->hidden)
         flags |= SDL_WINDOW_HIDDEN;
 
-    SDL_Window *window = SDL_CreateWindow(title != 0 ? title : "Halo 3", (int)width, (int)height, flags);
+    SDL_Window *window = SDL_CreateWindow(ctx->title != 0 ? ctx->title : "Halo 3",
+                                          (int)ctx->width, (int)ctx->height, flags);
     if (window == 0) {
         if (owns_video && --g_sdl3_video_owners == 0)
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        return 0;
+        return;
     }
 
     SDL_MetalView view = SDL_Metal_CreateView(window);
@@ -95,7 +118,7 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
         SDL_DestroyWindow(window);
         if (owns_video && --g_sdl3_video_owners == 0)
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        return 0;
+        return;
     }
 
     void *layer = SDL_Metal_GetLayer(view);
@@ -104,7 +127,7 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
         SDL_DestroyWindow(window);
         if (owns_video && --g_sdl3_video_owners == 0)
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        return 0;
+        return;
     }
 
     port_sdl3_window *win = (port_sdl3_window *)calloc(1, sizeof(port_sdl3_window));
@@ -113,17 +136,22 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
         SDL_DestroyWindow(window);
         if (owns_video && --g_sdl3_video_owners == 0)
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        return 0;
+        return;
+    }
+
+    if (!ctx->hidden) {
+        (void)SDL_ShowWindow(window);
+        (void)SDL_RaiseWindow(window);
     }
 
     win->window = window;
     win->metal_view = view;
     win->metal_layer = layer;
     win->window_id = SDL_GetWindowID(window);
-    win->width = width;
-    win->height = height;
-    win->logical_width = width;
-    win->logical_height = height;
+    win->width = ctx->width;
+    win->height = ctx->height;
+    win->logical_width = ctx->width;
+    win->logical_height = ctx->height;
     win->revision = 1;
     win->focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0 ? 1 : 0;
     win->should_close = 0;
@@ -131,7 +159,21 @@ static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned
     win->event_cb = 0;
     win->event_userdata = 0;
     sdl3_refresh_extent(win, 0);
-    return win;
+    ctx->result = win;
+}
+
+static port_sdl3_window *sdl3_window_create_internal(const char *title, unsigned int width, unsigned int height,
+                                                      int resizable, int hidden)
+{
+    sdl3_create_ctx ctx;
+    ctx.title = title;
+    ctx.width = width;
+    ctx.height = height;
+    ctx.resizable = resizable;
+    ctx.hidden = hidden;
+    ctx.result = 0;
+    sdl3_run_on_main_sync(sdl3_window_create_on_main, &ctx);
+    return ctx.result;
 }
 
 port_sdl3_window *port_sdl3_window_create(const char *title, unsigned int width, unsigned int height, int resizable)
@@ -145,8 +187,9 @@ port_sdl3_window *port_sdl3_window_create_hidden(const char *title, unsigned int
     return sdl3_window_create_internal(title, width, height, resizable, 1);
 }
 
-void port_sdl3_window_destroy(port_sdl3_window *win)
+static void sdl3_window_destroy_on_main(void *raw)
 {
+    port_sdl3_window *win = (port_sdl3_window *)raw;
     if (win == 0)
         return;
     if (win->metal_view != 0)
@@ -156,6 +199,13 @@ void port_sdl3_window_destroy(port_sdl3_window *win)
     if (win->owns_sdl_video && --g_sdl3_video_owners == 0)
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
     free(win);
+}
+
+void port_sdl3_window_destroy(port_sdl3_window *win)
+{
+    if (win == 0)
+        return;
+    sdl3_run_on_main_sync(sdl3_window_destroy_on_main, win);
 }
 
 void *port_sdl3_window_metal_layer(const port_sdl3_window *win)
@@ -181,11 +231,11 @@ void port_sdl3_window_extent(const port_sdl3_window *win, unsigned int *width, u
         return;
     }
     if (width != 0)
-        *width = win->width;
+        *width = __atomic_load_n(&win->width, __ATOMIC_RELAXED);
     if (height != 0)
-        *height = win->height;
+        *height = __atomic_load_n(&win->height, __ATOMIC_RELAXED);
     if (revision != 0)
-        *revision = win->revision;
+        *revision = __atomic_load_n(&win->revision, __ATOMIC_ACQUIRE);
 }
 
 void port_sdl3_window_logical_extent(const port_sdl3_window *win, unsigned int *width, unsigned int *height)
@@ -198,9 +248,9 @@ void port_sdl3_window_logical_extent(const port_sdl3_window *win, unsigned int *
         return;
     }
     if (width != 0)
-        *width = win->logical_width;
+        *width = __atomic_load_n(&win->logical_width, __ATOMIC_RELAXED);
     if (height != 0)
-        *height = win->logical_height;
+        *height = __atomic_load_n(&win->logical_height, __ATOMIC_RELAXED);
 }
 
 unsigned int port_sdl3_window_id(const port_sdl3_window *win)
@@ -210,7 +260,7 @@ unsigned int port_sdl3_window_id(const port_sdl3_window *win)
 
 int port_sdl3_window_is_focused(const port_sdl3_window *win)
 {
-    return win != 0 ? win->focused : 0;
+    return win != 0 ? __atomic_load_n(&win->focused, __ATOMIC_RELAXED) : 0;
 }
 
 void port_sdl3_window_set_event_callback(port_sdl3_window *win, port_sdl3_event_callback callback, void *userdata)
@@ -221,20 +271,24 @@ void port_sdl3_window_set_event_callback(port_sdl3_window *win, port_sdl3_event_
     win->event_userdata = userdata;
 }
 
-int port_sdl3_window_poll(port_sdl3_window *win)
-{
-    if (win == 0)
-        return 0;
+typedef struct {
+    port_sdl3_window *win;
+    int keep_open;
+} sdl3_poll_ctx;
 
+static void sdl3_window_poll_on_main(void *raw)
+{
+    sdl3_poll_ctx *ctx = (sdl3_poll_ctx *)raw;
+    port_sdl3_window *win = ctx->win;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
         case SDL_EVENT_QUIT:
-            win->should_close = 1;
+            __atomic_store_n(&win->should_close, 1, __ATOMIC_RELEASE);
             break;
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             if (ev.window.windowID == win->window_id)
-                win->should_close = 1;
+                __atomic_store_n(&win->should_close, 1, __ATOMIC_RELEASE);
             break;
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -244,11 +298,11 @@ int port_sdl3_window_poll(port_sdl3_window *win)
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             if (ev.window.windowID == win->window_id)
-                win->focused = 1;
+                __atomic_store_n(&win->focused, 1, __ATOMIC_RELAXED);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             if (ev.window.windowID == win->window_id)
-                win->focused = 0;
+                __atomic_store_n(&win->focused, 0, __ATOMIC_RELAXED);
             break;
         default:
             break;
@@ -256,5 +310,16 @@ int port_sdl3_window_poll(port_sdl3_window *win)
         if (win->event_cb != 0)
             win->event_cb(&ev, win->event_userdata);
     }
-    return win->should_close ? 0 : 1;
+    ctx->keep_open = __atomic_load_n(&win->should_close, __ATOMIC_ACQUIRE) ? 0 : 1;
+}
+
+int port_sdl3_window_poll(port_sdl3_window *win)
+{
+    if (win == 0)
+        return 0;
+    sdl3_poll_ctx ctx;
+    ctx.win = win;
+    ctx.keep_open = 1;
+    sdl3_run_on_main_sync(sdl3_window_poll_on_main, &ctx);
+    return ctx.keep_open;
 }

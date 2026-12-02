@@ -11,6 +11,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -148,6 +149,35 @@ static enum e_port_key key_of_win32_vk(unsigned int vk)
     }
 }
 
+static void darwin_run_on_main_sync(void (*fn)(void *), void *ctx)
+{
+    if (pthread_main_np() != 0)
+        fn(ctx);
+    else
+        dispatch_sync_f(dispatch_get_main_queue(), ctx, fn);
+}
+
+typedef struct {
+    SDL_Window *sdl_win;
+    int set_capture;
+    int capture;
+    int set_text;
+    int text;
+} darwin_cursor_text_ctx;
+
+static void darwin_cursor_text_on_main(void *raw)
+{
+    darwin_cursor_text_ctx *ctx = (darwin_cursor_text_ctx *)raw;
+    if (ctx->set_capture)
+        (void)SDL_SetWindowRelativeMouseMode(ctx->sdl_win, ctx->capture != 0);
+    if (ctx->set_text) {
+        if (ctx->text)
+            (void)SDL_StartTextInput(ctx->sdl_win);
+        else
+            (void)SDL_StopTextInput(ctx->sdl_win);
+    }
+}
+
 static void darwin_sync_cursor_and_text(port_sdl3_window *win)
 {
     if (win == 0)
@@ -155,29 +185,37 @@ static void darwin_sync_cursor_and_text(port_sdl3_window *win)
     SDL_Window *sdl_win = (SDL_Window *)port_sdl3_window_sdl_handle(win);
     if (sdl_win == 0)
         return;
+    darwin_cursor_text_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sdl_win = sdl_win;
+
     const int focused = port_sdl3_window_is_focused(win);
     const int want_capture = focused && !g_dw.guide && port_input_mouse_capture();
     if (want_capture != g_dw.capture_applied) {
         g_dw.capture_applied = want_capture;
-        (void)SDL_SetWindowRelativeMouseMode(sdl_win, want_capture != 0);
+        ctx.set_capture = 1;
+        ctx.capture = want_capture;
     }
     const int want_text = focused && g_dw.guide;
     if (want_text != g_dw.text_input_active) {
         g_dw.text_input_active = want_text;
-        if (want_text)
-            (void)SDL_StartTextInput(sdl_win);
-        else
-            (void)SDL_StopTextInput(sdl_win);
+        ctx.set_text = 1;
+        ctx.text = want_text;
     }
+    if (ctx.set_capture || ctx.set_text)
+        darwin_run_on_main_sync(darwin_cursor_text_on_main, &ctx);
 }
 
-static void darwin_window_mode_apply(port_sdl3_window *win, int mode)
+typedef struct {
+    SDL_Window *sdl_win;
+    int mode;
+} darwin_window_mode_ctx;
+
+static void darwin_window_mode_on_main(void *raw)
 {
-    if (win == 0)
-        return;
-    SDL_Window *sdl_win = (SDL_Window *)port_sdl3_window_sdl_handle(win);
-    if (sdl_win == 0)
-        return;
+    darwin_window_mode_ctx *ctx = (darwin_window_mode_ctx *)raw;
+    SDL_Window *sdl_win = ctx->sdl_win;
+    const int mode = ctx->mode;
     if (mode == PORT_WINDOW_MODE_FULLSCREEN) {
         (void)SDL_SetWindowFullscreenMode(sdl_win, 0);
         (void)SDL_SetWindowFullscreen(sdl_win, true);
@@ -194,6 +232,19 @@ static void darwin_window_mode_apply(port_sdl3_window *win, int mode)
         (void)SDL_SetWindowFullscreen(sdl_win, false);
         (void)SDL_SetWindowBordered(sdl_win, true);
     }
+}
+
+static void darwin_window_mode_apply(port_sdl3_window *win, int mode)
+{
+    if (win == 0)
+        return;
+    SDL_Window *sdl_win = (SDL_Window *)port_sdl3_window_sdl_handle(win);
+    if (sdl_win == 0)
+        return;
+    darwin_window_mode_ctx ctx;
+    ctx.sdl_win = sdl_win;
+    ctx.mode = mode;
+    darwin_run_on_main_sync(darwin_window_mode_on_main, &ctx);
     g_dw.window_mode = mode;
 }
 
@@ -497,11 +548,20 @@ int port_window_open(const char *title, unsigned int width, unsigned int height)
         port_window_input_unlock();
         return 0;
     }
+    port_window_input_unlock();
+
+    // Create the SDL3 window on the main thread without holding g_window_lock.
     port_sdl3_window *win = port_sdl3_window_create(title, width, height, 1);
     if (win == 0) {
         port_write_error("window: cannot open SDL3 Metal window\n");
-        port_window_input_unlock();
         return 0;
+    }
+
+    port_window_input_lock();
+    if (g_win != 0) {
+        port_window_input_unlock();
+        port_sdl3_window_destroy(win);
+        return 1;
     }
     memset(&g_dw, 0, sizeof(g_dw));
     g_dw.window_mode = PORT_WINDOW_MODE_WINDOWED;
@@ -596,19 +656,28 @@ void port_window_close(void)
 {
     port_window_input_lock();
     port_sdl3_window *win = g_win;
+    const int was_text = g_dw.text_input_active;
+    const int was_capture = g_dw.capture_applied;
     if (win != 0) {
-        SDL_Window *sdl_win = (SDL_Window *)port_sdl3_window_sdl_handle(win);
-        port_input_keyboard_attach(0);
-        if (sdl_win != 0) {
-            if (g_dw.text_input_active)
-                (void)SDL_StopTextInput(sdl_win);
-            if (g_dw.capture_applied)
-                (void)SDL_SetWindowRelativeMouseMode(sdl_win, false);
-        }
         port_sdl3_window_set_event_callback(win, 0, 0);
         __atomic_store_n(&g_win, 0, __ATOMIC_RELEASE);
-        port_sdl3_window_destroy(win);
         memset(&g_dw, 0, sizeof(g_dw));
     }
     port_window_input_unlock();
+
+    if (win != 0) {
+        port_input_keyboard_attach(0);
+        SDL_Window *sdl_win = (SDL_Window *)port_sdl3_window_sdl_handle(win);
+        if (sdl_win != 0 && (was_text || was_capture)) {
+            darwin_cursor_text_ctx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.sdl_win = sdl_win;
+            ctx.set_text = was_text;
+            ctx.text = 0;
+            ctx.set_capture = was_capture;
+            ctx.capture = 0;
+            darwin_run_on_main_sync(darwin_cursor_text_on_main, &ctx);
+        }
+        port_sdl3_window_destroy(win);
+    }
 }
