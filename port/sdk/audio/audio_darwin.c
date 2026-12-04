@@ -250,8 +250,55 @@ static int open_sdl(unsigned channels, port_audio_sink *sink)
     return 1;
 }
 
+// ---- Silent null sink (used when HALO3_HEADLESS=1 and HALO3_AUDIO != 1) ----
+
+static unsigned long long g_null_clock_start_us;
+static unsigned long long g_null_clock_frames;
+
+static void null_close(void)
+{
+    g_null_clock_frames = 0;
+}
+
+static int null_write(const float *frames, unsigned count)
+{
+    (void)frames;
+    if (count == 0)
+        return 1;
+    if (g_null_clock_frames == 0)
+        g_null_clock_start_us = port_audio_host_time_us();
+    g_null_clock_frames += count;
+    const unsigned long long due = g_null_clock_start_us + g_null_clock_frames * 1000000ull / PORT_AUDIO_RATE;
+    const unsigned long long now = port_audio_host_time_us();
+    if (due > now)
+        port_audio_host_sleep_us((unsigned)(due - now));
+    return 1;
+}
+
+static int audio_headless_muted(void)
+{
+    const char *headless = getenv("HALO3_HEADLESS");
+    if (headless == 0 || headless[0] != '1' || headless[1] != 0)
+        return 0;
+    const char *audio = getenv("HALO3_AUDIO");
+    if (audio != 0 && audio[0] == '1' && audio[1] == 0)
+        return 0;
+    return 1;
+}
+
 int port_audio_host_open(const char *forced, unsigned channels, port_audio_sink *sink)
 {
+    if (channels == 0 || channels > 8 || sink == 0)
+        return 0;
+    if (audio_headless_muted()) {
+        g_null_clock_frames = 0;
+        sink->name = "null";
+        sink->channels = channels;
+        sink->exact = 0;
+        sink->write = null_write;
+        sink->close = null_close;
+        return 1;
+    }
     if (forced != 0 && strcmp(forced, "sdl") != 0 && strcmp(forced, "sdl3") != 0
         && strcmp(forced, "coreaudio") != 0) {
         port_audio_log("port: audio: unknown HALO3_AUDIO_BACKEND on Darwin; using SDL3\n");
