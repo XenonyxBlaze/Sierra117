@@ -1013,6 +1013,30 @@ ANCHORS: list[tuple[str, str, str]] = [
         "        }\n"
         "    }\n",
     ),
+    (
+        "xe_pipeline_monolithic_metal_tess",
+        "    if (kind == k_xe_pipeline_tessellated) {\n"
+        "        const uint32_t tess_vs = shader_pack_xenos_helper(g_pack, 0), tess_tcs = shader_pack_xenos_helper(g_pack, 1);\n"
+        "        if (tess_vs == SHADER_PACK_NOT_FOUND || tess_tcs == SHADER_PACK_NOT_FOUND)\n"
+        "            return 0;\n"
+        "        stages[n++] = { k_gpu_stage_vertex, xe_module(tess_vs), 0 };\n"
+        "        stages[n++] = { k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };\n"
+        "        stages[n++] = { k_gpu_stage_tess_eval, xe_module(vs), 0 };\n"
+        "    } else {\n",
+        "#ifdef __APPLE__\n"
+        "    if (kind == k_xe_pipeline_tessellated && g_gpu->caps.kind == k_gpu_backend_metal) {\n"
+        "        stages[n++] = { k_gpu_stage_tess_eval, xe_module(vs), 0 };\n"
+        "    } else\n"
+        "#endif\n"
+        "    if (kind == k_xe_pipeline_tessellated) {\n"
+        "        const uint32_t tess_vs = shader_pack_xenos_helper(g_pack, 0), tess_tcs = shader_pack_xenos_helper(g_pack, 1);\n"
+        "        if (tess_vs == SHADER_PACK_NOT_FOUND || tess_tcs == SHADER_PACK_NOT_FOUND)\n"
+        "            return 0;\n"
+        "        stages[n++] = { k_gpu_stage_vertex, xe_module(tess_vs), 0 };\n"
+        "        stages[n++] = { k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };\n"
+        "        stages[n++] = { k_gpu_stage_tess_eval, xe_module(vs), 0 };\n"
+        "    } else {\n",
+    ),
 ]
 
 

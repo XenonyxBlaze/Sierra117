@@ -5,6 +5,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "metal_backend.h"
+#include "metal_water_tess.h"
 
 #if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
 #pragma clang diagnostic push
@@ -143,6 +144,7 @@ struct s_metal_pipeline_handle {
 
 struct s_gpu_pipeline {
     bool is_compute;
+    bool is_tessellated;
     id<MTLRenderPipelineState> render_pso;
     id<MTLDepthStencilState> depth_stencil_state;
     id<MTLComputePipelineState> compute_pso;
@@ -665,6 +667,10 @@ struct s_metal_frame {
     std::vector<s_gpu_buffer *> retired_buffers;
     std::vector<s_gpu_image *> retired_images;
     std::vector<s_metal_bind_group *> frame_bind_groups;
+    id<MTLBuffer> tess_factor_buf;
+    NSUInteger tess_factor_cursor;
+    NSUInteger tess_factor_capacity;
+    std::vector<id<MTLBuffer>> retired_tess_buffers;
 };
 
 struct s_metal_state {
@@ -694,6 +700,9 @@ struct s_metal_state {
     uint32_t rendering;
     uint32_t rendering_width;
     uint32_t rendering_height;
+    s_gpu_image *rendering_colors[GPU_MAX_COLOR_ATTACHMENTS];
+    uint32_t rendering_color_count;
+    s_gpu_image *rendering_depth;
     uint32_t occlusion_active;
     uint32_t pipelines_created;
     s_gpu_stats stats;
@@ -756,6 +765,8 @@ struct s_metal_state {
     id<MTLSamplerState> blit_sampler;
     id<MTLRenderPipelineState> blit_pso;
     MTLPixelFormat blit_pso_format;
+    id<MTLComputePipelineState> water_tess_pso;
+    bool water_tess_pso_attempted;
 
     // CAMetalLayer swapchain state
     CAMetalLayer *layer;
@@ -896,7 +907,17 @@ void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_crea
     caps->triangle_fans = 0u;                  // Metal has no triangle fan primitive
     caps->clip_distance = 1u;                  // Metal supports [[clip_distance]]
     caps->geometry = 0u;                       // Metal has no geometry shaders
-    caps->tessellation = 0u;                   // Phase 3A VS grid; Phase 4 enables hardware patches
+    if (@available(macOS 11.0, *)) {
+        if (@available(macOS 13.0, *)) {
+            caps->tessellation = ([dev supportsFamily:MTLGPUFamilyMetal3] || [dev supportsFamily:MTLGPUFamilyMac2])
+                                     ? 1u
+                                     : 0u;
+        } else {
+            caps->tessellation = [dev supportsFamily:MTLGPUFamilyMac2] ? 1u : 0u;
+        }
+    } else {
+        caps->tessellation = 0u;
+    }
     caps->full_draw_index = 1u;
     caps->sampler_mirror_clamp_to_edge = [dev supportsFamily:MTLGPUFamilyMac2] ? 1u : 0u;
     // caps->pipeline_library is the VK_EXT_graphics_pipeline_library 4-part VkPipeline
@@ -1248,6 +1269,9 @@ void end_render_pass_if_active(s_metal_state *m)
     m->rendering = 0u;
     m->rendering_width = 0u;
     m->rendering_height = 0u;
+    m->rendering_color_count = 0u;
+    m->rendering_depth = 0;
+    memset(m->rendering_colors, 0, sizeof(m->rendering_colors));
 }
 
 id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char *caller)
@@ -1318,6 +1342,8 @@ void destroy_frame_retired(s_metal_state *m, s_metal_frame &f)
         delete bg;
     }
     f.frame_bind_groups.clear();
+    f.retired_tess_buffers.clear();
+    f.tess_factor_cursor = 0u;
 }
 
 void op_destroy(s_gpu_backend *gpu)
@@ -1363,6 +1389,9 @@ void op_destroy(s_gpu_backend *gpu)
                     f.semaphore_acquired = false;
                 }
                 destroy_frame_retired(m, f);
+                f.tess_factor_buf = nil;
+                f.tess_factor_capacity = 0u;
+                f.tess_factor_cursor = 0u;
                 f.semaphore = nil;
             }
             for (s_metal_bind_group *bg : m->cached_bind_groups)
@@ -1415,6 +1444,8 @@ void op_destroy(s_gpu_backend *gpu)
             m->blit_sampler = nil;
             m->blit_vs = nil;
             m->blit_fs = nil;
+            m->water_tess_pso = nil;
+            m->water_tess_pso_attempted = false;
         }
         if (m->has_live_buffers_mutex) {
             pthread_mutex_destroy(&m->live_buffers_mutex);
@@ -3304,12 +3335,25 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
         s_metal_mutex_guard comp_lock(&m->compiler_mutex, m->has_compiler_mutex);
 
         id<MTLFunction> vs_fn = nil;
+        id<MTLFunction> tes_fn = nil;
         id<MTLFunction> fs_fn = nil;
         s_metal_shader *vs_sh = 0;
+        s_metal_shader *tes_sh = 0;
         s_metal_shader *fs_sh = 0;
+        bool has_tess_stage = false;
         for (uint32_t i = 0u; i < stage_count; i++) {
             s_metal_shader *sh = (s_metal_shader *)stages[i].module;
-            if (stages[i].stage == k_gpu_stage_vertex) {
+            if (stages[i].stage == k_gpu_stage_tess_eval) {
+                has_tess_stage = true;
+                tes_sh = sh;
+                tes_fn = resolve_shader_function(m, sh, stages[i].entry);
+                if (sh != 0 && tes_fn == nil) {
+                    log_text(m, "metal: graphics_pipeline_create_stages failed to resolve tess_eval function");
+                    return 0;
+                }
+            } else if (stages[i].stage == k_gpu_stage_tess_control) {
+                has_tess_stage = true;
+            } else if (stages[i].stage == k_gpu_stage_vertex) {
                 vs_sh = sh;
                 vs_fn = resolve_shader_function(m, sh, stages[i].entry);
             } else if (stages[i].stage == k_gpu_stage_fragment) {
@@ -3321,14 +3365,24 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
                 }
             }
         }
+        if (tes_fn != nil) {
+            vs_fn = tes_fn;
+            vs_sh = tes_sh;
+        }
         if (vs_fn == nil) {
             log_text(m, "metal: graphics_pipeline_create_stages missing vertex function");
             return 0;
         }
 
+        const bool is_tessellated = (vs_fn.patchType != MTLPatchTypeNone) ||
+                                    (state->topology == k_gpu_topology_patch_list) ||
+                                    has_tess_stage;
+
         MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
         rpd.vertexFunction = vs_fn;
         rpd.fragmentFunction = fs_fn;
+        if (is_tessellated)
+            metal_water_tess_configure_rpd(rpd);
         NSUInteger req_samples = state->sample_count > 0u ? (NSUInteger)state->sample_count : 1u;
         if (![m->device supportsTextureSampleCount:req_samples]) {
             log_text(m, "metal: unsupported rasterSampleCount=%lu; clamping to 1", (unsigned long)req_samples);
@@ -3400,6 +3454,7 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
         if (pipe == 0)
             return 0;
         pipe->is_compute = false;
+        pipe->is_tessellated = is_tessellated;
         pipe->render_pso = pso;
         pipe->depth_stencil_state = dss;
         pipe->state = *state;
@@ -3803,6 +3858,9 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         m->rendering = 0u;
         m->rendering_width = 0u;
         m->rendering_height = 0u;
+        m->rendering_color_count = 0u;
+        m->rendering_depth = 0;
+        memset(m->rendering_colors, 0, sizeof(m->rendering_colors));
         m->bound_graphics_pipeline = 0;
         m->has_bound_graphics_state = false;
         m->bound_compute_pipeline = 0;
@@ -3835,6 +3893,9 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
         m->rendering = 0u;
         m->rendering_width = 0u;
         m->rendering_height = 0u;
+        m->rendering_color_count = 0u;
+        m->rendering_depth = 0;
+        memset(m->rendering_colors, 0, sizeof(m->rendering_colors));
 
         s_metal_frame &f = m->frames[m->frame_index];
         id<MTLCommandBuffer> cb = m->active_cb;
@@ -4155,6 +4216,10 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         m->rendering = 1u;
         m->rendering_width = width;
         m->rendering_height = height;
+        m->rendering_color_count = color_count;
+        for (uint32_t i = 0u; i < GPU_MAX_COLOR_ATTACHMENTS; i++)
+            m->rendering_colors[i] = (i < color_count && colors != 0) ? colors[i] : 0;
+        m->rendering_depth = depth;
 
         mark_live_buffers_resident_render(m, enc);
 
@@ -4599,6 +4664,129 @@ void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_co
                      baseInstance:first_instance];
 }
 
+bool reopen_render_pass(s_metal_state *m)
+{
+    if (m == 0 || m->recording == 0 || m->active_cb == nil || m->rendering == 0u ||
+        m->rendering_width == 0u || m->rendering_height == 0u) {
+        return false;
+    }
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.renderTargetWidth = m->rendering_width;
+    rpd.renderTargetHeight = m->rendering_height;
+
+    const uint32_t color_count =
+        m->rendering_color_count <= GPU_MAX_COLOR_ATTACHMENTS ? m->rendering_color_count : GPU_MAX_COLOR_ATTACHMENTS;
+    for (uint32_t i = 0u; i < color_count; i++) {
+        s_gpu_image *img = m->rendering_colors[i];
+        if (img == 0 || img->texture == nil)
+            continue;
+        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+        ca.texture = img->texture;
+        ca.level = 0;
+        ca.slice = 0;
+        ca.loadAction = MTLLoadActionLoad;
+        ca.storeAction = MTLStoreActionStore;
+    }
+
+    if (m->rendering_depth != 0 && m->rendering_depth->texture != nil) {
+        s_gpu_image *depth = m->rendering_depth;
+        MTLRenderPassDepthAttachmentDescriptor *da = rpd.depthAttachment;
+        da.texture = depth->texture;
+        da.level = 0;
+        da.slice = 0;
+        da.loadAction = MTLLoadActionLoad;
+        da.storeAction = MTLStoreActionStore;
+
+        if (format_is_depth_stencil(depth->desc.format) ||
+            depth->pixel_format == MTLPixelFormatDepth24Unorm_Stencil8 ||
+            depth->pixel_format == MTLPixelFormatDepth32Float_Stencil8) {
+            MTLRenderPassStencilAttachmentDescriptor *sa = rpd.stencilAttachment;
+            sa.texture = depth->texture;
+            sa.level = 0;
+            sa.slice = 0;
+            sa.loadAction = MTLLoadActionLoad;
+            sa.storeAction = MTLStoreActionStore;
+        }
+    }
+
+    id<MTLRenderCommandEncoder> enc = [m->active_cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil) {
+        log_text(m, "metal: reopen renderCommandEncoderWithDescriptor failed");
+        m->rendering = 0u;
+        m->rendering_width = 0u;
+        m->rendering_height = 0u;
+        m->rendering_color_count = 0u;
+        m->rendering_depth = 0;
+        memset(m->rendering_colors, 0, sizeof(m->rendering_colors));
+        return false;
+    }
+
+    m->render_enc = enc;
+    m->encoder_kind = k_encoder_render;
+    mark_live_buffers_resident_render(m, enc);
+    m->render_bindings_dirty = true;
+    flush_render_bindings(m);
+    return true;
+}
+
+id<MTLComputePipelineState> ensure_water_tess_pso(s_metal_state *m)
+{
+    if (m == 0 || m->device == nil)
+        return nil;
+    if (m->water_tess_pso != nil)
+        return m->water_tess_pso;
+    s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
+    if (m->water_tess_pso == nil && !m->water_tess_pso_attempted) {
+        m->water_tess_pso_attempted = true;
+        NSError *err = nil;
+        m->water_tess_pso = metal_water_tess_compile_kernel(m->device, &err);
+        if (m->water_tess_pso == nil) {
+            log_text(m, "metal: water_tess_factors kernel compile failed: %s",
+                     err != nil ? err.localizedDescription.UTF8String : "unknown error");
+        }
+    }
+    return m->water_tess_pso;
+}
+
+void read_water_tess_system_params(const s_metal_state *m, float *out_min_factor, float *out_max_factor,
+                                   uint32_t *out_endian_mode)
+{
+    *out_min_factor = 1.0f;
+    *out_max_factor = (float)METAL_WATER_TESS_MAX_FACTOR;
+    *out_endian_mode = k_metal_water_tess_endian_none;
+    if (m == 0 || m->bound_groups[0] == 0)
+        return;
+    const s_metal_bind_group *bg0 = m->bound_groups[0];
+    uint32_t dyn_idx = 0u;
+    for (const s_metal_bound_buffer &b : bg0->buffers) {
+        NSUInteger off = b.offset;
+        if (b.type == k_gpu_binding_uniform_buffer_dynamic) {
+            if (dyn_idx < m->bound_dynamic_offset_counts[0])
+                off += m->bound_dynamic_offsets[0][dyn_idx];
+            dyn_idx++;
+        }
+        if (b.binding == 0u && b.buffer != nil) {
+            const uint8_t *sys_bytes = (const uint8_t *)b.buffer.contents;
+            if (sys_bytes != 0 && off + 192u <= b.buffer.length) {
+                float sys_min = 1.0f;
+                float sys_max = (float)METAL_WATER_TESS_MAX_FACTOR;
+                uint32_t sys_endian = 0u;
+                memcpy(&sys_min, sys_bytes + off + 176u, sizeof(float));
+                memcpy(&sys_max, sys_bytes + off + 180u, sizeof(float));
+                memcpy(&sys_endian, sys_bytes + off + 184u, sizeof(uint32_t));
+                if (sys_min != 0.0f || sys_max != 0.0f) {
+                    *out_min_factor = sys_min;
+                    *out_max_factor = sys_max;
+                }
+                if (sys_endian <= k_metal_water_tess_endian_16in32)
+                    *out_endian_mode = sys_endian;
+            }
+            break;
+        }
+    }
+}
+
 void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                          int32_t vertex_offset, uint32_t first_instance)
 {
@@ -4609,6 +4797,92 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
     if (index_count == 0u || instance_count == 0u)
         return;
 
+    const MTLIndexType idx_type = (m->bound_index_type == k_gpu_index_uint32) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+    const NSUInteger idx_bytes = (idx_type == MTLIndexTypeUInt32) ? 4u : 2u;
+    const NSUInteger byte_offset = (NSUInteger)m->bound_index_offset + (NSUInteger)first_index * idx_bytes;
+
+    if (m->bound_graphics_pipeline->is_tessellated ||
+        m->bound_graphics_pipeline->state.topology == k_gpu_topology_patch_list) {
+        (void)vertex_offset;
+        if (m->bound_index_type != k_gpu_index_uint32) {
+            log_text(m, "metal: tessellated draw_indexed requires uint32 factor words");
+            return;
+        }
+        const uint32_t patch_count = index_count / 3u;
+        if (patch_count == 0u)
+            return;
+        if (byte_offset + (NSUInteger)patch_count * 12u > m->bound_index_buffer->buffer.length) {
+            log_text(m, "metal: tessellated draw_indexed factor buffer out of bounds");
+            return;
+        }
+        @autoreleasepool {
+            id<MTLComputePipelineState> tess_pso = ensure_water_tess_pso(m);
+            if (tess_pso == nil)
+                return;
+
+            float min_factor = 1.0f;
+            float max_factor = (float)METAL_WATER_TESS_MAX_FACTOR;
+            uint32_t endian_mode = k_metal_water_tess_endian_none;
+            read_water_tess_system_params(m, &min_factor, &max_factor, &endian_mode);
+
+            const NSUInteger factor_bytes = (NSUInteger)patch_count * METAL_WATER_TESS_FACTOR_BYTES;
+            const NSUInteger aligned_bytes = (factor_bytes + 15u) & ~(NSUInteger)15u;
+            s_metal_frame &frame = m->frames[m->frame_index];
+            if (frame.tess_factor_buf == nil ||
+                frame.tess_factor_cursor + aligned_bytes > frame.tess_factor_capacity) {
+                if (frame.tess_factor_buf != nil)
+                    frame.retired_tess_buffers.push_back(frame.tess_factor_buf);
+                NSUInteger new_cap = frame.tess_factor_capacity * 2u;
+                if (new_cap < 64u * 1024u)
+                    new_cap = 64u * 1024u;
+                if (new_cap < aligned_bytes)
+                    new_cap = aligned_bytes;
+                frame.tess_factor_buf = [m->device newBufferWithLength:new_cap options:MTLResourceStorageModePrivate];
+                if (frame.tess_factor_buf == nil) {
+                    frame.tess_factor_capacity = 0u;
+                    frame.tess_factor_cursor = 0u;
+                    log_text(m, "metal: failed to allocate tessellation factor buffer (%lu bytes)",
+                             (unsigned long)new_cap);
+                    return;
+                }
+                frame.tess_factor_capacity = new_cap;
+                frame.tess_factor_cursor = 0u;
+            }
+            id<MTLBuffer> factor_buf = frame.tess_factor_buf;
+            const NSUInteger factor_offset = frame.tess_factor_cursor;
+            frame.tess_factor_cursor += aligned_bytes;
+
+            id<MTLBuffer> src_buf = m->bound_index_buffer->buffer;
+            end_active_encoder(m);
+            id<MTLComputeCommandEncoder> comp_enc = [m->active_cb computeCommandEncoder];
+            if (comp_enc == nil) {
+                log_text(m, "metal: computeCommandEncoder failed for water_tess_factors");
+                reopen_render_pass(m);
+                return;
+            }
+            m->compute_enc = comp_enc;
+            m->encoder_kind = k_encoder_compute;
+            metal_water_tess_dispatch_factors(comp_enc, tess_pso, src_buf, byte_offset, factor_buf, factor_offset,
+                                              patch_count, k_metal_water_tess_input_xenos_u32x3, endian_mode, 1u,
+                                              min_factor, max_factor);
+            end_active_encoder(m);
+            if (!reopen_render_pass(m))
+                return;
+
+            [m->render_enc setTessellationFactorBuffer:factor_buf
+                                                offset:factor_offset
+                                        instanceStride:0u];
+            [m->render_enc drawPatches:0u
+                            patchStart:0u
+                            patchCount:(NSUInteger)patch_count
+                      patchIndexBuffer:nil
+                patchIndexBufferOffset:0u
+                         instanceCount:(NSUInteger)instance_count
+                          baseInstance:(NSUInteger)first_instance];
+        }
+        return;
+    }
+
     flush_render_bindings(m);
 
     MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
@@ -4616,9 +4890,6 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
         log_text(m, "metal: unsupported draw_indexed topology %u", m->bound_graphics_pipeline->state.topology);
         return;
     }
-    const MTLIndexType idx_type = (m->bound_index_type == k_gpu_index_uint32) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
-    const NSUInteger idx_bytes = (idx_type == MTLIndexTypeUInt32) ? 4u : 2u;
-    const NSUInteger byte_offset = (NSUInteger)m->bound_index_offset + (NSUInteger)first_index * idx_bytes;
 
     [m->render_enc drawIndexedPrimitives:prim
                               indexCount:index_count
