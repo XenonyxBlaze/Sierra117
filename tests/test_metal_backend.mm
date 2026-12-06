@@ -349,7 +349,16 @@ int main(void)
         CHECK(caps->point_sprites == 1u, "caps.point_sprites == 1");
         CHECK(caps->triangle_fans == 0u, "caps.triangle_fans == 0");
         CHECK(caps->geometry == 0u, "caps.geometry == 0");
-        CHECK(caps->tessellation == 0u, "caps.tessellation == 0");
+        CHECK(caps->tessellation == 0u || caps->tessellation == 1u,
+              "caps.tessellation is boolean (0 or 1)");
+#if defined(__APPLE__)
+        if (@available(macOS 11.0, *)) {
+            if ([MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyMetal3] ||
+                [MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyMac2]) {
+                CHECK(caps->tessellation == 1u, "caps.tessellation == 1 on Metal 3 / Mac2");
+            }
+        }
+#endif
         CHECK(caps->pipeline_library == 0u, "caps.pipeline_library == 0");
 
         printf("Selected GPU: %s\n", caps->device_name);
