@@ -3186,9 +3186,9 @@ gpu_sampler op_sampler_create(s_gpu_backend *gpu, const struct s_gpu_sampler_des
         sd.tAddressMode = mtl_address_mode(m->device, desc->address_v);
         sd.rAddressMode = mtl_address_mode(m->device, desc->address_w);
         sd.borderColor = mtl_border_color(desc->border_color);
-        sd.maxAnisotropy = desc->max_anisotropy > 1.0f ? (NSUInteger)fminf(desc->max_anisotropy, 16.0f) : 1u;
-        sd.lodMinClamp = desc->min_lod;
-        sd.lodMaxClamp = desc->max_lod > desc->min_lod ? desc->max_lod : 1000.0f;
+        sd.maxAnisotropy = desc->max_anisotropy > 1.0f ? (NSUInteger)fminf(desc->max_anisotropy + 0.5f, 16.0f) : 1u;
+        sd.lodMinClamp = desc->min_lod >= 0.0f ? desc->min_lod : 0.0f;
+        sd.lodMaxClamp = desc->max_lod >= sd.lodMinClamp ? desc->max_lod : sd.lodMinClamp;
         sd.compareFunction = desc->compare_enable != 0u ? mtl_compare_function(desc->compare_op)
                                                         : MTLCompareFunctionNever;
         sd.supportArgumentBuffers = YES;
