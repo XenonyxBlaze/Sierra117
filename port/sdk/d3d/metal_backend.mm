@@ -2306,7 +2306,7 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
         usleep(50000);
     }
     if (pso != nil) {
-        if (m->binary_archive != nil && rpd.fragmentFunction != nil) {
+        if (m->binary_archive != nil && rpd.vertexFunction != nil && rpd.fragmentFunction != nil) {
             if (@available(macOS 11.0, *)) {
                 NSError *add_err = nil;
                 if ([m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:&add_err]) {
