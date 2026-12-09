@@ -658,6 +658,15 @@ struct s_metal_vertex_binding {
     uint32_t stride;
 };
 
+const uint32_t k_metal_occlusion_slots = 4096u;
+const uint32_t k_metal_occlusion_records = 1024u;
+const uint32_t k_metal_occlusion_record_slots = 16u;
+
+struct s_metal_occlusion_record {
+    uint32_t slots[k_metal_occlusion_record_slots];
+    uint32_t slot_count;
+};
+
 struct s_metal_frame {
     dispatch_semaphore_t semaphore;
     bool semaphore_acquired;
@@ -671,6 +680,13 @@ struct s_metal_frame {
     NSUInteger tess_factor_cursor;
     NSUInteger tess_factor_capacity;
     std::vector<id<MTLBuffer>> retired_tess_buffers;
+    id<MTLBuffer> visibility_buf;
+    uint32_t occlusion_slots;
+    uint32_t occlusion_records;
+    s_metal_occlusion_record records[k_metal_occlusion_records];
+    uint32_t results_serial;
+    uint32_t result_count;
+    uint64_t results[k_metal_occlusion_records];
 };
 
 struct s_metal_state {
@@ -689,6 +705,7 @@ struct s_metal_state {
     uint32_t frame_count;
     uint32_t frame_index;
     uint32_t frame_serial;
+    uint32_t last_completed_serial;
     uint32_t recording;
     s_metal_frame frames[GPU_FRAMES_MAX];
     id<MTLCommandBuffer> active_cb;
@@ -704,6 +721,7 @@ struct s_metal_state {
     uint32_t rendering_color_count;
     s_gpu_image *rendering_depth;
     uint32_t occlusion_active;
+    uint32_t occlusion_running;
     uint32_t pipelines_created;
     s_gpu_stats stats;
 
@@ -1235,12 +1253,54 @@ void mark_single_buffer_resident_if_active(s_metal_state *m, id<MTLBuffer> mtl_b
 
 // ---- backend operations ----
 
+void mark_serial_completed(s_metal_state *m, uint32_t serial)
+{
+    if (m == 0 || serial == 0u)
+        return;
+    uint32_t cur = __atomic_load_n(&m->last_completed_serial, __ATOMIC_RELAXED);
+    while (serial > cur &&
+           !__atomic_compare_exchange_n(&m->last_completed_serial, &cur, serial,
+                                        true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
+void occlusion_resume(s_metal_state *m)
+{
+    if (m == 0 || m->occlusion_active == 0u || m->occlusion_running != 0u)
+        return;
+    if (m->rendering == 0u || m->render_enc == nil)
+        return;
+    s_metal_frame &frame = m->frames[m->frame_index];
+    if (frame.visibility_buf == nil || m->occlusion_active > frame.occlusion_records)
+        return;
+    s_metal_occlusion_record &record = frame.records[m->occlusion_active - 1u];
+    if (frame.occlusion_slots >= k_metal_occlusion_slots ||
+        record.slot_count >= k_metal_occlusion_record_slots) {
+        return;
+    }
+    const uint32_t slot = frame.occlusion_slots++;
+    record.slots[record.slot_count++] = slot;
+    [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeCounting
+                                    offset:(NSUInteger)slot * sizeof(uint64_t)];
+    m->occlusion_running = slot + 1u;
+}
+
+void occlusion_suspend(s_metal_state *m)
+{
+    if (m == 0 || m->occlusion_running == 0u)
+        return;
+    if (m->encoder_kind == k_encoder_render && m->render_enc != nil)
+        [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0u];
+    m->occlusion_running = 0u;
+}
+
 void end_active_encoder(s_metal_state *m)
 {
     if (m == 0)
         return;
     switch (m->encoder_kind) {
     case k_encoder_render:
+        occlusion_suspend(m);
         if (m->render_enc != nil)
             [m->render_enc endEncoding];
         m->render_enc = nil;
@@ -1392,6 +1452,11 @@ void op_destroy(s_gpu_backend *gpu)
                 f.tess_factor_buf = nil;
                 f.tess_factor_capacity = 0u;
                 f.tess_factor_cursor = 0u;
+                f.visibility_buf = nil;
+                f.occlusion_slots = 0u;
+                f.occlusion_records = 0u;
+                f.results_serial = 0u;
+                f.result_count = 0u;
                 f.semaphore = nil;
             }
             for (s_metal_bind_group *bg : m->cached_bind_groups)
@@ -2306,7 +2371,7 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
         usleep(50000);
     }
     if (pso != nil) {
-        if (m->binary_archive != nil && rpd.fragmentFunction != nil) {
+        if (m->binary_archive != nil && rpd.vertexFunction != nil && rpd.fragmentFunction != nil) {
             if (@available(macOS 11.0, *)) {
                 NSError *add_err = nil;
                 if ([m->binary_archive addRenderPipelineFunctionsWithDescriptor:rpd error:&add_err]) {
@@ -3186,9 +3251,9 @@ gpu_sampler op_sampler_create(s_gpu_backend *gpu, const struct s_gpu_sampler_des
         sd.tAddressMode = mtl_address_mode(m->device, desc->address_v);
         sd.rAddressMode = mtl_address_mode(m->device, desc->address_w);
         sd.borderColor = mtl_border_color(desc->border_color);
-        sd.maxAnisotropy = desc->max_anisotropy > 1.0f ? (NSUInteger)fminf(desc->max_anisotropy, 16.0f) : 1u;
-        sd.lodMinClamp = desc->min_lod;
-        sd.lodMaxClamp = desc->max_lod > desc->min_lod ? desc->max_lod : 1000.0f;
+        sd.maxAnisotropy = desc->max_anisotropy > 1.0f ? (NSUInteger)fminf(desc->max_anisotropy + 0.5f, 16.0f) : 1u;
+        sd.lodMinClamp = desc->min_lod >= 0.0f ? desc->min_lod : 0.0f;
+        sd.lodMaxClamp = desc->max_lod >= sd.lodMinClamp ? desc->max_lod : sd.lodMinClamp;
         sd.compareFunction = desc->compare_enable != 0u ? mtl_compare_function(desc->compare_op)
                                                         : MTLCompareFunctionNever;
         sd.supportArgumentBuffers = YES;
@@ -3834,6 +3899,41 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         dispatch_semaphore_wait(f.semaphore, DISPATCH_TIME_FOREVER);
         f.semaphore_acquired = true;
 
+        if (f.serial != 0u)
+            mark_serial_completed(m, f.serial);
+        if (f.visibility_buf != nil && f.visibility_buf.contents != 0) {
+            const uint64_t *slot_values = (const uint64_t *)f.visibility_buf.contents;
+            const uint32_t rec_count =
+                f.occlusion_records <= k_metal_occlusion_records ? f.occlusion_records : k_metal_occlusion_records;
+            for (uint32_t r = 0u; r < rec_count; r++) {
+                const s_metal_occlusion_record &rec = f.records[r];
+                uint64_t total = 0u;
+                const uint32_t sc = rec.slot_count <= k_metal_occlusion_record_slots
+                                        ? rec.slot_count
+                                        : k_metal_occlusion_record_slots;
+                for (uint32_t s = 0u; s < sc; s++) {
+                    const uint32_t slot = rec.slots[s];
+                    if (slot < k_metal_occlusion_slots)
+                        total += slot_values[slot];
+                }
+                f.results[r] = total;
+            }
+            f.result_count = rec_count;
+            f.results_serial = f.serial;
+            if (f.occlusion_slots > 0u) {
+                const uint32_t clear_slots =
+                    f.occlusion_slots <= k_metal_occlusion_slots ? f.occlusion_slots : k_metal_occlusion_slots;
+                memset(f.visibility_buf.contents, 0, (size_t)clear_slots * sizeof(uint64_t));
+            }
+        } else {
+            f.result_count = 0u;
+            f.results_serial = f.serial;
+        }
+        f.occlusion_slots = 0u;
+        f.occlusion_records = 0u;
+        m->occlusion_active = 0u;
+        m->occlusion_running = 0u;
+
         destroy_frame_retired(m, f);
         f.submitted_cb = nil;
 
@@ -3890,6 +3990,7 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
 
     @autoreleasepool {
         end_active_encoder(m);
+        m->occlusion_active = 0u;
         m->rendering = 0u;
         m->rendering_width = 0u;
         m->rendering_height = 0u;
@@ -3918,16 +4019,20 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
             }
         }
 
+        const uint32_t cb_serial = f.serial;
         dispatch_semaphore_t sem = f.semaphore;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             (void)completed;
+            mark_serial_completed(m, cb_serial);
             dispatch_semaphore_signal(sem);
         }];
 
         f.submitted_cb = cb;
         [cb commit];
-        if (wait != 0u)
+        if (wait != 0u) {
             [cb waitUntilCompleted];
+            mark_serial_completed(m, cb_serial);
+        }
         if (cb.error != nil) {
             log_text(m, "metal: command buffer execution failed: %s",
                      cb.error.localizedDescription.UTF8String);
@@ -3959,6 +4064,7 @@ gpu_result op_frame_wait(s_gpu_backend *gpu, uint32_t slot)
         s_metal_frame &f = m->frames[slot];
         if (f.submitted_cb != nil) {
             [f.submitted_cb waitUntilCompleted];
+            mark_serial_completed(m, f.serial);
             if (f.submitted_cb.error != nil) {
                 log_text(m, "metal: frame slot %u command buffer error: %s",
                          slot, f.submitted_cb.error.localizedDescription.UTF8String);
@@ -4159,6 +4265,9 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.renderTargetWidth = width;
         rpd.renderTargetHeight = height;
+        s_metal_frame &cur_frame = m->frames[m->frame_index];
+        if (cur_frame.visibility_buf != nil)
+            rpd.visibilityResultBuffer = cur_frame.visibility_buf;
 
         const uint32_t flags = clear != 0 ? clear->flags : 0u;
         for (uint32_t i = 0; i < color_count; i++) {
@@ -4229,6 +4338,7 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         m->has_scissor = true;
         m->render_bindings_dirty = true;
         flush_render_bindings(m);
+        occlusion_resume(m);
     }
 }
 
@@ -4674,6 +4784,9 @@ bool reopen_render_pass(s_metal_state *m)
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.renderTargetWidth = m->rendering_width;
     rpd.renderTargetHeight = m->rendering_height;
+    s_metal_frame &cur_frame = m->frames[m->frame_index];
+    if (cur_frame.visibility_buf != nil)
+        rpd.visibilityResultBuffer = cur_frame.visibility_buf;
 
     const uint32_t color_count =
         m->rendering_color_count <= GPU_MAX_COLOR_ATTACHMENTS ? m->rendering_color_count : GPU_MAX_COLOR_ATTACHMENTS;
@@ -4727,6 +4840,7 @@ bool reopen_render_pass(s_metal_state *m)
     mark_live_buffers_resident_render(m, enc);
     m->render_bindings_dirty = true;
     flush_render_bindings(m);
+    occlusion_resume(m);
     return true;
 }
 
@@ -5315,34 +5429,89 @@ uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_
                : 0u;
 }
 
-// ---- occlusion queries (TODO(phase3)) ----
+// ---- occlusion queries ----
+
+void op_occlusion_end(s_gpu_backend *gpu)
+{
+    s_metal_state *m = mtl(gpu);
+    if (m == 0)
+        return;
+    if (m->recording != 0u)
+        occlusion_suspend(m);
+    m->occlusion_active = 0u;
+}
 
 int op_occlusion_begin(s_gpu_backend *gpu, uint32_t *out_serial, uint32_t *out_record)
 {
-    // TODO(phase3)
-    (void)gpu;
     if (out_serial != 0)
         *out_serial = 0u;
     if (out_record != 0)
         *out_record = 0u;
-    return 0;
-}
-
-void op_occlusion_end(s_gpu_backend *gpu)
-{
-    // TODO(phase3)
-    (void)gpu;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->recording == 0u || m->active_cb == nil)
+        return 0;
+    s_metal_frame &frame = m->frames[m->frame_index];
+    if (frame.visibility_buf == nil || frame.occlusion_records >= k_metal_occlusion_records)
+        return 0;
+    op_occlusion_end(gpu);
+    const uint32_t index = frame.occlusion_records++;
+    frame.records[index].slot_count = 0u;
+    m->occlusion_active = index + 1u;
+    if (m->rendering != 0u && m->render_enc != nil)
+        occlusion_resume(m);
+    if (out_serial != 0)
+        *out_serial = frame.serial;
+    if (out_record != 0)
+        *out_record = index;
+    return 1;
 }
 
 int op_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_t record, uint64_t *out_samples)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)serial;
-    (void)record;
     if (out_samples != 0)
         *out_samples = 0u;
-    return 0;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || serial == 0u)
+        return 1;
+    const uint32_t completed_serial = __atomic_load_n(&m->last_completed_serial, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0u; i < m->frame_count; i++) {
+        const s_metal_frame &frame = m->frames[i];
+        if (frame.results_serial == serial && frame.serial != serial) {
+            if (out_samples != 0)
+                *out_samples = record < frame.result_count ? frame.results[record] : 0u;
+            return 1;
+        }
+        if (frame.serial != serial)
+            continue;
+        if (m->recording != 0u && i == m->frame_index)
+            return 0;
+        const bool cb_done =
+            (completed_serial >= serial) ||
+            (frame.submitted_cb != nil &&
+             (frame.submitted_cb.status == MTLCommandBufferStatusCompleted ||
+              frame.submitted_cb.status == MTLCommandBufferStatusError));
+        if (!cb_done)
+            return 0;
+        if (record >= frame.occlusion_records || frame.visibility_buf == nil ||
+            frame.visibility_buf.contents == 0) {
+            return 1;
+        }
+        const s_metal_occlusion_record &rec = frame.records[record];
+        const uint64_t *slot_values = (const uint64_t *)frame.visibility_buf.contents;
+        uint64_t total = 0u;
+        const uint32_t sc = rec.slot_count <= k_metal_occlusion_record_slots
+                                ? rec.slot_count
+                                : k_metal_occlusion_record_slots;
+        for (uint32_t s = 0u; s < sc; s++) {
+            const uint32_t slot = rec.slots[s];
+            if (slot < k_metal_occlusion_slots)
+                total += slot_values[slot];
+        }
+        if (out_samples != 0)
+            *out_samples = total;
+        return 1;
+    }
+    return 1;
 }
 
 // ---- presentation (CAMetalLayer swapchain) ----
@@ -5874,6 +6043,15 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
                 log_text(m, "metal: failed to create frame semaphore %u", i);
                 op_destroy(&self->base);
                 return k_gpu_error;
+            }
+            m->frames[i].visibility_buf =
+                [dev newBufferWithLength:(NSUInteger)k_metal_occlusion_slots * sizeof(uint64_t)
+                                 options:MTLResourceStorageModeShared];
+            if (m->frames[i].visibility_buf != nil && m->frames[i].visibility_buf.contents != 0) {
+                memset(m->frames[i].visibility_buf.contents, 0,
+                       (size_t)k_metal_occlusion_slots * sizeof(uint64_t));
+            } else {
+                log_text(m, "metal: failed to allocate occlusion visibility buffer %u", i);
             }
         }
 

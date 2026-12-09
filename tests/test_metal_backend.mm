@@ -318,6 +318,187 @@ static int test_binary_archive_persistence(void)
     return 0;
 }
 
+static int test_occlusion_queries(s_gpu_backend *gpu)
+{
+    static const char k_occ_msl[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct VsOut { float4 pos [[position]]; };\n"
+        "vertex VsOut occ_vs(uint vid [[vertex_id]], const device float4 *positions [[buffer(0)]]) {\n"
+        "    VsOut o;\n"
+        "    o.pos = positions[vid];\n"
+        "    return o;\n"
+        "}\n"
+        "fragment float4 occ_fs() { return float4(0.0, 1.0, 0.0, 1.0); }\n";
+
+    const uint32_t k_w = 64u, k_h = 64u;
+    s_gpu_image_desc cdesc = {};
+    cdesc.view_type = k_gpu_view_2d;
+    cdesc.format = k_gpu_format_r8g8b8a8_unorm;
+    cdesc.width = k_w;
+    cdesc.height = k_h;
+    cdesc.depth = 1u;
+    cdesc.mip_levels = 1u;
+    cdesc.array_layers = 1u;
+    cdesc.usage = k_gpu_image_color_attachment | k_gpu_image_sampled;
+    s_gpu_image *color = gpu_image_create(gpu, &cdesc);
+    CHECK(color != 0, "occlusion test color image created");
+
+    s_gpu_image_desc ddesc = {};
+    ddesc.view_type = k_gpu_view_2d;
+    ddesc.format = k_gpu_format_d32_sfloat_s8_uint;
+    ddesc.width = k_w;
+    ddesc.height = k_h;
+    ddesc.depth = 1u;
+    ddesc.mip_levels = 1u;
+    ddesc.array_layers = 1u;
+    ddesc.usage = k_gpu_image_depth_stencil_attachment;
+    s_gpu_image *depth = gpu_image_create(gpu, &ddesc);
+    CHECK(depth != 0, "occlusion test depth image created");
+
+    // Front triangle (z = 0.25) and occluded back triangle (z = 0.75) in one vertex buffer
+    const float verts[6][4] = {
+        {  0.0f,  0.6f, 0.25f, 1.0f },
+        {  0.6f, -0.6f, 0.25f, 1.0f },
+        { -0.6f, -0.6f, 0.25f, 1.0f },
+        {  0.0f,  0.3f, 0.75f, 1.0f },
+        {  0.3f, -0.3f, 0.75f, 1.0f },
+        { -0.3f, -0.3f, 0.75f, 1.0f },
+    };
+    s_gpu_buffer *vb = gpu_buffer_create(
+        gpu, sizeof(verts), k_gpu_buffer_vertex, k_gpu_memory_upload);
+    CHECK(vb != 0, "occlusion test vertex buffer created");
+    memcpy(gpu_buffer_mapped(gpu, vb), verts, sizeof(verts));
+
+    gpu_shader sh = metal_shader_create_msl(gpu, k_occ_msl, sizeof(k_occ_msl) - 1u, 0);
+    CHECK(sh != GPU_NULL_HANDLE, "occlusion test shader compiled");
+
+    s_gpu_shader_stage stages[2] = {};
+    stages[0].stage = k_gpu_stage_vertex;
+    stages[0].module = sh;
+    stages[0].entry = "occ_vs";
+    stages[1].stage = k_gpu_stage_fragment;
+    stages[1].module = sh;
+    stages[1].entry = "occ_fs";
+
+    s_gpu_graphics_state state = {};
+    state.topology = k_gpu_topology_triangle_list;
+    state.cull_mode = k_gpu_cull_none;
+    state.front_face = k_gpu_front_face_clockwise;
+    state.depth_test = 1u;
+    state.depth_write = 1u;
+    state.depth_compare = k_gpu_compare_less_equal;
+    state.sample_count = 1u;
+    state.color_attachment_count = 1u;
+    state.color_formats[0] = k_gpu_format_r8g8b8a8_unorm;
+    state.depth_format = k_gpu_format_d32_sfloat_s8_uint;
+    state.stencil_format = k_gpu_format_d32_sfloat_s8_uint;
+    state.blend[0].write_mask = GPU_COLOR_WRITE_ALL;
+
+    s_gpu_pipeline *pipe = gpu_graphics_pipeline_create_stages(gpu, stages, 2u, GPU_NULL_HANDLE, &state, 0u);
+    CHECK(pipe != 0, "occlusion test pipeline created");
+
+    // Frame A: visible triangle + depth-occluded triangle inside render pass
+    CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "occlusion frame A begin");
+
+    s_gpu_clear clr = {};
+    clr.flags = k_gpu_clear_color | k_gpu_clear_depth | k_gpu_clear_stencil;
+    clr.color_mask = 1u;
+    clr.color[3] = 1.0f;
+    clr.depth = 1.0f;
+    clr.stencil = 0u;
+
+    gpu_cmd_begin_rendering(gpu, &color, 1u, depth, &clr);
+    gpu_cmd_set_viewport(gpu, 0.0f, 0.0f, (float)k_w, (float)k_h, 0.0f, 1.0f);
+    gpu_cmd_set_scissor(gpu, 0, 0, k_w, k_h);
+    gpu_cmd_bind_pipeline(gpu, pipe);
+    gpu_cmd_bind_vertex_buffer(gpu, 0u, vb, 0u, sizeof(float) * 4u);
+
+    uint32_t serial_vis = 0u, rec_vis = 0u;
+    CHECK(gpu_occlusion_begin(gpu, &serial_vis, &rec_vis) == 1, "gpu_occlusion_begin visible succeeded");
+    CHECK(gpu_occlusion_active(gpu) == 1, "gpu_occlusion_active == 1 while open");
+    gpu_cmd_draw(gpu, 3u, 1u, 0u, 0u);
+    gpu_occlusion_end(gpu);
+    CHECK(gpu_occlusion_active(gpu) == 0, "gpu_occlusion_active == 0 after end");
+
+    uint32_t serial_occ = 0u, rec_occ = 0u;
+    CHECK(gpu_occlusion_begin(gpu, &serial_occ, &rec_occ) == 1, "gpu_occlusion_begin occluded succeeded");
+    gpu_cmd_draw(gpu, 3u, 1u, 3u, 0u);
+    gpu_occlusion_end(gpu);
+
+    uint64_t pending_samples = 0u;
+    CHECK(gpu_occlusion_result(gpu, serial_vis, rec_vis, &pending_samples) == 0,
+          "occlusion_result returns 0 while frame is still recording");
+
+    gpu_cmd_end_rendering(gpu);
+    CHECK(gpu_frame_end(gpu, 1u) == k_gpu_ok, "occlusion frame A end");
+
+    uint64_t vis_samples = 0u, occ_samples = 999u;
+    CHECK(gpu_occlusion_result(gpu, serial_vis, rec_vis, &vis_samples) == 1 && vis_samples > 0u,
+          "visible triangle occlusion_result > 0");
+    CHECK(gpu_occlusion_result(gpu, serial_occ, rec_occ, &occ_samples) == 1 && occ_samples == 0u,
+          "depth-occluded triangle occlusion_result == 0");
+
+    // Frame B: query begun BEFORE begin_rendering spanning a render pass
+    CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "occlusion frame B begin");
+    uint32_t serial_pre = 0u, rec_pre = 0u;
+    CHECK(gpu_occlusion_begin(gpu, &serial_pre, &rec_pre) == 1, "gpu_occlusion_begin before rendering succeeded");
+    gpu_cmd_begin_rendering(gpu, &color, 1u, depth, &clr);
+    gpu_cmd_set_viewport(gpu, 0.0f, 0.0f, (float)k_w, (float)k_h, 0.0f, 1.0f);
+    gpu_cmd_set_scissor(gpu, 0, 0, k_w, k_h);
+    gpu_cmd_bind_pipeline(gpu, pipe);
+    gpu_cmd_bind_vertex_buffer(gpu, 0u, vb, 0u, sizeof(float) * 4u);
+    gpu_cmd_draw(gpu, 3u, 1u, 0u, 0u);
+    gpu_cmd_end_rendering(gpu);
+    gpu_occlusion_end(gpu);
+    CHECK(gpu_frame_end(gpu, 1u) == k_gpu_ok, "occlusion frame B end");
+
+    uint64_t pre_samples = 0u;
+    CHECK(gpu_occlusion_result(gpu, serial_pre, rec_pre, &pre_samples) == 1 && pre_samples == vis_samples,
+          "pre-render-pass occlusion query sample count matches");
+
+    // Frame C: wrap frame slot 0 so Frame A's result comes from cached ring results[]
+    CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "occlusion frame C begin");
+    CHECK(gpu_frame_end(gpu, 1u) == k_gpu_ok, "occlusion frame C end");
+
+    uint64_t cached_samples = 0u;
+    CHECK(gpu_occlusion_result(gpu, serial_vis, rec_vis, &cached_samples) == 1 && cached_samples == vis_samples,
+          "ring-cached occlusion_result preserves Frame A samples after slot reuse");
+
+    // Verify mipmap + anisotropy + single-mip sampler creation
+    s_gpu_sampler_desc aniso_desc = {};
+    aniso_desc.mag_filter = k_gpu_filter_linear;
+    aniso_desc.min_filter = k_gpu_filter_linear;
+    aniso_desc.mipmap_mode = k_gpu_filter_linear;
+    aniso_desc.max_anisotropy = 16.0f;
+    aniso_desc.min_lod = 0.0f;
+    aniso_desc.max_lod = 1000.0f;
+    gpu_sampler aniso_smp = gpu_sampler_create(gpu, &aniso_desc);
+    CHECK(aniso_smp != GPU_NULL_HANDLE, "16x anisotropic mipmapped sampler created");
+    gpu_sampler_destroy(gpu, aniso_smp);
+
+    s_gpu_sampler_desc single_mip_desc = {};
+    single_mip_desc.mag_filter = k_gpu_filter_linear;
+    single_mip_desc.min_filter = k_gpu_filter_linear;
+    single_mip_desc.mipmap_mode = k_gpu_filter_nearest;
+    single_mip_desc.min_lod = 0.0f;
+    single_mip_desc.max_lod = 0.0f;
+    gpu_sampler single_mip_smp = gpu_sampler_create(gpu, &single_mip_desc);
+    CHECK(single_mip_smp != GPU_NULL_HANDLE, "explicit single-mip (max_lod=0) sampler created");
+    gpu_sampler_destroy(gpu, single_mip_smp);
+
+    gpu_pipeline_destroy(gpu, pipe);
+    metal_shader_destroy(gpu, sh);
+    gpu_buffer_destroy(gpu, vb);
+    gpu_image_destroy(gpu, depth);
+    gpu_image_destroy(gpu, color);
+
+    printf("PASS: Metal 3 occlusion queries verified (visible=%llu, occluded=%llu, prepass=%llu, cached=%llu)\n",
+           (unsigned long long)vis_samples, (unsigned long long)occ_samples,
+           (unsigned long long)pre_samples, (unsigned long long)cached_samples);
+    return 0;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -506,6 +687,9 @@ int main(void)
                stats.memory_allocations, stats.immediate_submits);
         CHECK(stats.memory_allocations == 4u, "4 allocations recorded");
         CHECK(stats.immediate_submits == 2u, "2 immediate submits recorded");
+
+        if (test_occlusion_queries(gpu) != 0)
+            return 1;
 
         gpu_backend_destroy(gpu);
 
