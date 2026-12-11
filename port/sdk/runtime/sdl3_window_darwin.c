@@ -53,9 +53,11 @@ static void sdl3_refresh_extent(port_sdl3_window *win, int bump_revision)
 
     int pw = 0;
     int ph = 0;
-    if (!SDL_GetWindowSizeInPixels(win->window, &pw, &ph)) {
-        pw = lw;
-        ph = lh;
+    if (!SDL_GetWindowSizeInPixels(win->window, &pw, &ph) || pw <= 0 || ph <= 0) {
+        const float density = SDL_GetWindowPixelDensity(win->window);
+        const float scale = density > 0.0f ? density : 1.0f;
+        pw = lw > 0 ? (int)((float)lw * scale + 0.5f) : 0;
+        ph = lh > 0 ? (int)((float)lh * scale + 0.5f) : 0;
     }
     if (pw > 0 && ph > 0) {
         const unsigned int cur_w = __atomic_load_n(&win->width, __ATOMIC_RELAXED);
@@ -99,6 +101,9 @@ static void sdl3_window_create_on_main(void *raw)
         g_sdl3_video_owners++;
     }
 
+    /* SDL_WINDOW_HIGH_PIXEL_DENSITY + SDL_Metal_CreateView configures the CAMetalLayer
+     * contentsScale to match SDL_GetWindowPixelDensity(window) (e.g. 2.0 on Retina) and
+     * keeps drawableSize sized to SDL_GetWindowSizeInPixels across window resizes. */
     SDL_WindowFlags flags = SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (ctx->resizable)
         flags |= SDL_WINDOW_RESIZABLE;
@@ -293,6 +298,8 @@ static void sdl3_window_poll_on_main(void *raw)
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_METAL_VIEW_RESIZED:
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
             if (ev.window.windowID == win->window_id)
                 sdl3_refresh_extent(win, 1);
             break;
