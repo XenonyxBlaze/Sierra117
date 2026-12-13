@@ -10,12 +10,23 @@ fi
 DURATION="${DURATION:-60}"
 DUMP_EVERY="${DUMP_EVERY:-10}"
 DUMP_FRAMES="${DUMP_FRAMES:-1}"
+RES_SCALE="${RES_SCALE:-2}"
 OUT_DIR="${OUT_DIR:-build/frames_windowed_c9}"
 BIN="${BIN:-./build/halo3}"
 SHADER_PACK="${SHADER_PACK:-build/shader-sweep/mainmenu.pack}"
 SHADER_PACK_MSL="${SHADER_PACK_MSL:-build/shader-sweep/mainmenu.h3msl}"
 DISC="${DISC:-local/disc}"
 EXTRA_ENV="${EXTRA_ENV:-}"
+
+case "$RES_SCALE" in
+    1|2|3)
+        EXPECTED_RES="$((1152 * RES_SCALE))x$((640 * RES_SCALE))"
+        ;;
+    *)
+        echo "ERROR: RES_SCALE must be 1, 2, or 3 (got '$RES_SCALE')" >&2
+        exit 2
+        ;;
+esac
 
 LOG_FILE="$OUT_DIR/boot.log"
 
@@ -46,6 +57,7 @@ if [[ "$ANALYZE_ONLY" != "1" ]]; then
         "HALO3_SKIP_INTRO=1"
         "HALO3_RENDERER=metal"
         "HALO3_VULKAN=1"
+        "HALO3_RES_SCALE=$RES_SCALE"
         "HALO3_DISC=$DISC"
         "HALO3_SHADER_PACK=$SHADER_PACK"
         "HALO3_SHADER_PACK_MSL=$SHADER_PACK_MSL"
@@ -66,7 +78,7 @@ if [[ "$ANALYZE_ONLY" != "1" ]]; then
     echo "=== Cycle 9 Windowed Verification (Cocoa CAMetalLayer + Audio) ==="
     echo "BIN=$BIN"
     echo "OUT_DIR=$OUT_DIR"
-    echo "DURATION=${DURATION}s DUMP_FRAMES=$DUMP_FRAMES DUMP_EVERY=$DUMP_EVERY"
+    echo "DURATION=${DURATION}s RES_SCALE=$RES_SCALE EXPECTED_RES=$EXPECTED_RES DUMP_FRAMES=$DUMP_FRAMES DUMP_EVERY=$DUMP_EVERY"
     if [[ -n "$EXTRA_ENV" ]]; then
         echo "EXTRA_ENV=$EXTRA_ENV"
     fi
@@ -114,7 +126,7 @@ else
     echo "OUT_DIR=$OUT_DIR"
 fi
 
-python3 - "$OUT_DIR" "$LOG_FILE" "$DUMP_FRAMES" << 'PY'
+python3 - "$OUT_DIR" "$LOG_FILE" "$DUMP_FRAMES" "$EXPECTED_RES" << 'PY'
 import glob
 import operator
 import os
@@ -124,6 +136,7 @@ import sys
 out_dir = sys.argv[1]
 log_file = sys.argv[2]
 dump_frames = sys.argv[3] == "1"
+expected_res = sys.argv[4]
 
 
 def read_ppm_p6(path):
@@ -162,6 +175,7 @@ def read_ppm_p6(path):
 complete_frames = 0
 nonzero_frames = 0
 truncated_frames = 0
+resolutions_seen = []
 
 if dump_frames:
     frames = sorted(glob.glob(os.path.join(out_dir, "frame_*.ppm")))
@@ -176,6 +190,9 @@ if dump_frames:
             truncated_frames += 1
             print(f"  {name}: SKIPPED ({exc})")
             continue
+        res_tag = f"{w}x{h}"
+        if res_tag not in resolutions_seen:
+            resolutions_seen.append(res_tag)
         zeros = zero_cache.get(len(data))
         if zeros is None:
             zeros = b"\x00" * len(data)
@@ -202,8 +219,16 @@ if dump_frames:
         mean_lum = (0.2126 * sum(r) + 0.7152 * sum(g) + 0.0722 * sum(b)) / n_pix if n_pix else 0.0
         print(f"  {name}: {w}x{h} maxval={maxval} nonzero={nz_count}/{n_pix} ({nz_pct:.2f}%) mean_lum={mean_lum:.2f}")
 
+    rendered_res = ",".join(resolutions_seen) if resolutions_seen else "none"
+    res_verified = (len(resolutions_seen) == 1 and resolutions_seen[0] == expected_res)
     print(f"COMPLETE_FRAMES={complete_frames} (truncated={truncated_frames})")
     print(f"NONZERO_FRAMES={nonzero_frames}/{complete_frames}")
+    print(f"RENDERED_RES={rendered_res}")
+    print(f"EXPECTED_RES={expected_res}")
+    print(f"RES_VERIFIED={int(res_verified)}")
+else:
+    rendered_res = "none"
+    res_verified = True
 
 print("\n--- Boot Log Summary ---")
 if not os.path.isfile(log_file):
@@ -230,9 +255,11 @@ window_match = re.search(r"window (\d+x\d+)", log_text)
 has_window_1152x640 = "window 1152x640" in log_text
 has_sdl3_audio = "port: audio: output sdl3, stereo at 48000 Hz" in log_text
 sigsegv_count = len(re.findall(r"SIGSEGV", log_text))
+serialize_err_count = len(re.findall(r"serializeToURL error", log_text))
 print(f"  window_match: {window_match.group(0) if window_match else 'none'} (1152x640={int(has_window_1152x640)})")
 print(f"  audio_sdl3: {int(has_sdl3_audio)}")
 print(f"  SIGSEGV (informational): {sigsegv_count}")
+print(f"  serializeToURL error: {serialize_err_count}")
 
 ok = True
 for label, cnt in forbidden.items():
@@ -247,6 +274,9 @@ if not has_sdl3_audio:
     ok = False
 if dump_frames and (complete_frames < 1 or nonzero_frames < 1):
     print("FAIL: expected at least 1 complete nonzero PPM frame", file=sys.stderr)
+    ok = False
+if dump_frames and not res_verified:
+    print(f"FAIL: expected RENDERED_RES={expected_res}, got {rendered_res}", file=sys.stderr)
     ok = False
 
 if not ok:
