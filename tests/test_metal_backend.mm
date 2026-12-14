@@ -28,6 +28,22 @@ static void test_log(void *context, const char *text)
         fprintf(stdout, "[backend] %s", text);
 }
 
+static id<MTLDevice> find_metal_device_by_name(const char *device_name)
+{
+    NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+    if (device_name != 0 && device_name[0] != '\0') {
+        for (id<MTLDevice> candidate in devices) {
+            if (candidate.name != nil && strcmp(candidate.name.UTF8String, device_name) == 0)
+                return candidate;
+        }
+    }
+    for (id<MTLDevice> candidate in devices) {
+        if (!candidate.isLowPower && !candidate.isHeadless)
+            return candidate;
+    }
+    return MTLCreateSystemDefaultDevice();
+}
+
 static void restore_env(const char *name, const char *saved_value, bool had_value)
 {
     if (had_value)
@@ -175,18 +191,11 @@ static int test_binary_archive_persistence(void)
         size_t read_size = cache_size;
         CHECK(gpu_get_pipeline_cache(gpu1, cache_blob, &read_size) == k_gpu_ok && read_size == cache_size,
               "gpu_get_pipeline_cache read full blob");
+        std::string selected_name = gpu_caps(gpu1)->device_name;
         gpu_backend_destroy(gpu1);
 
-        // Verify persisted .metallib opens cleanly via MTLBinaryArchiveDescriptor
-        id<MTLDevice> dev = nil;
-        for (id<MTLDevice> candidate in MTLCopyAllDevices()) {
-            if (!candidate.isLowPower && !candidate.isHeadless) {
-                dev = candidate;
-                break;
-            }
-        }
-        if (dev == nil)
-            dev = MTLCreateSystemDefaultDevice();
+        // Verify persisted .metallib opens cleanly via MTLBinaryArchiveDescriptor on the same device
+        id<MTLDevice> dev = find_metal_device_by_name(selected_name.c_str());
         CHECK(dev != nil, "MTLDevice selection succeeded");
         MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
         bad.url = [NSURL fileURLWithPath:nsPath];
@@ -499,6 +508,99 @@ static int test_occlusion_queries(s_gpu_backend *gpu)
     return 0;
 }
 
+static int test_d24s8_fallback_render(s_gpu_backend *gpu, id<MTLDevice> selected_dev)
+{
+    static const char k_d24_msl[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct VsOut { float4 pos [[position]]; };\n"
+        "vertex VsOut d24_vs(uint vid [[vertex_id]]) {\n"
+        "    const float2 pos[3] = { float2(0.0, 0.5), float2(0.5, -0.5), float2(-0.5, -0.5) };\n"
+        "    VsOut o;\n"
+        "    o.pos = float4(pos[vid], 0.5, 1.0);\n"
+        "    return o;\n"
+        "}\n"
+        "fragment float4 d24_fs() { return float4(0.1, 0.8, 0.3, 1.0); }\n";
+
+    s_gpu_image_desc cdesc = {};
+    cdesc.view_type = k_gpu_view_2d;
+    cdesc.format = k_gpu_format_r8g8b8a8_unorm;
+    cdesc.width = 32u;
+    cdesc.height = 32u;
+    cdesc.depth = 1u;
+    cdesc.mip_levels = 1u;
+    cdesc.array_layers = 1u;
+    cdesc.usage = k_gpu_image_color_attachment | k_gpu_image_sampled;
+    s_gpu_image *color = gpu_image_create(gpu, &cdesc);
+    CHECK(color != 0, "D24S8 render test color image created");
+
+    s_gpu_image_desc ddesc = {};
+    ddesc.view_type = k_gpu_view_2d;
+    ddesc.format = k_gpu_format_d24_unorm_s8_uint;
+    ddesc.width = 32u;
+    ddesc.height = 32u;
+    ddesc.depth = 1u;
+    ddesc.mip_levels = 1u;
+    ddesc.array_layers = 1u;
+    ddesc.usage = k_gpu_image_depth_stencil_attachment | k_gpu_image_sampled;
+    s_gpu_image *depth = gpu_image_create(gpu, &ddesc);
+    CHECK(depth != 0, "D24S8 render test depth-stencil image created");
+
+    gpu_shader sh = metal_shader_create_msl(gpu, k_d24_msl, sizeof(k_d24_msl) - 1u, 0);
+    CHECK(sh != GPU_NULL_HANDLE, "D24S8 render test shader compiled");
+
+    s_gpu_shader_stage stages[2] = {};
+    stages[0].stage = k_gpu_stage_vertex;
+    stages[0].module = sh;
+    stages[0].entry = "d24_vs";
+    stages[1].stage = k_gpu_stage_fragment;
+    stages[1].module = sh;
+    stages[1].entry = "d24_fs";
+
+    s_gpu_graphics_state state = {};
+    state.topology = k_gpu_topology_triangle_list;
+    state.cull_mode = k_gpu_cull_none;
+    state.front_face = k_gpu_front_face_clockwise;
+    state.depth_test = 1u;
+    state.depth_write = 1u;
+    state.depth_compare = k_gpu_compare_less_equal;
+    state.sample_count = 1u;
+    state.color_attachment_count = 1u;
+    state.color_formats[0] = k_gpu_format_r8g8b8a8_unorm;
+    state.depth_format = k_gpu_format_d24_unorm_s8_uint;
+    state.stencil_format = k_gpu_format_d24_unorm_s8_uint;
+    state.blend[0].write_mask = GPU_COLOR_WRITE_ALL;
+
+    s_gpu_pipeline *pipe = gpu_graphics_pipeline_create_stages(gpu, stages, 2u, GPU_NULL_HANDLE, &state, 0u);
+    CHECK(pipe != 0, "D24S8 graphics pipeline created (native or D32FS8 fallback)");
+
+    CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "D24S8 render frame begin");
+    s_gpu_clear clr = {};
+    clr.flags = k_gpu_clear_color | k_gpu_clear_depth | k_gpu_clear_stencil;
+    clr.color_mask = 1u;
+    clr.color[3] = 1.0f;
+    clr.depth = 1.0f;
+    clr.stencil = 0u;
+    gpu_cmd_begin_rendering(gpu, &color, 1u, depth, &clr);
+    gpu_cmd_set_viewport(gpu, 0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f);
+    gpu_cmd_set_scissor(gpu, 0, 0, 32u, 32u);
+    gpu_cmd_bind_pipeline(gpu, pipe);
+    gpu_cmd_draw(gpu, 3u, 1u, 0u, 0u);
+    gpu_cmd_end_rendering(gpu);
+    CHECK(gpu_frame_end(gpu, 1u) == k_gpu_ok, "D24S8 render frame end");
+
+    gpu_pipeline_destroy(gpu, pipe);
+    metal_shader_destroy(gpu, sh);
+    gpu_image_destroy(gpu, depth);
+    gpu_image_destroy(gpu, color);
+
+    printf("PASS: D24S8 depth-stencil pipeline + render pass verified (D24S8=%d -> %s)\n",
+           (int)selected_dev.isDepth24Stencil8PixelFormatSupported,
+           selected_dev.isDepth24Stencil8PixelFormatSupported ? "Depth24Unorm_Stencil8"
+                                                              : "Depth32Float_Stencil8");
+    return 0;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -532,17 +634,22 @@ int main(void)
         CHECK(caps->geometry == 0u, "caps.geometry == 0");
         CHECK(caps->tessellation == 0u || caps->tessellation == 1u,
               "caps.tessellation is boolean (0 or 1)");
+        id<MTLDevice> selected_dev = find_metal_device_by_name(caps->device_name);
+        CHECK(selected_dev != nil, "selected MTLDevice resolved by name");
 #if defined(__APPLE__)
         if (@available(macOS 11.0, *)) {
-            if ([MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyMetal3] ||
-                [MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyMac2]) {
+            if ([selected_dev supportsFamily:MTLGPUFamilyMetal3] ||
+                [selected_dev supportsFamily:MTLGPUFamilyMac2]) {
                 CHECK(caps->tessellation == 1u, "caps.tessellation == 1 on Metal 3 / Mac2");
             }
         }
 #endif
         CHECK(caps->pipeline_library == 0u, "caps.pipeline_library == 0");
 
-        printf("Selected GPU: %s\n", caps->device_name);
+        printf("Selected GPU: %s (rwTier=%lu, D24S8=%d)\n",
+               caps->device_name,
+               (unsigned long)selected_dev.readWriteTextureSupport,
+               (int)selected_dev.isDepth24Stencil8PixelFormatSupported);
         printf("s_gpu_caps:\n");
         printf("  kind=%u name=%s api=%s %u.%u shader_fmt=0x%08x\n",
                caps->kind, caps->name, caps->api_name, caps->api_major, caps->api_minor,
@@ -574,8 +681,17 @@ int main(void)
               "BC1 format mapping");
         CHECK(metal_pixel_format_from_gpu(gpu, k_gpu_format_d32_sfloat_s8_uint) == MTLPixelFormatDepth32Float_Stencil8,
               "D32FS8 format mapping");
-        CHECK(metal_pixel_format_from_gpu(gpu, k_gpu_format_d24_unorm_s8_uint) != MTLPixelFormatInvalid,
+        const MTLPixelFormat expected_d24 = selected_dev.isDepth24Stencil8PixelFormatSupported
+                                                ? MTLPixelFormatDepth24Unorm_Stencil8
+                                                : MTLPixelFormatDepth32Float_Stencil8;
+        CHECK(metal_pixel_format_from_gpu(gpu, k_gpu_format_d24_unorm_s8_uint) == expected_d24,
               "D24S8 format mapping (native or D32FS8 fallback)");
+        CHECK(gpu_format_storage(gpu, k_gpu_format_r8g8b8a8_unorm) == 1u,
+              "RGBA8Unorm storage supported on Tier 1 and Tier 2");
+        const uint32_t expected_bgra_storage =
+            selected_dev.readWriteTextureSupport >= MTLReadWriteTextureTier2 ? 1u : 0u;
+        CHECK(gpu_format_storage(gpu, k_gpu_format_b8g8r8a8_unorm) == expected_bgra_storage,
+              "BGRA8Unorm storage gated by MTLReadWriteTextureTier2");
 
         // 1. Host-visible buffer: create -> map -> write -> read -> unmap/invalidate -> destroy
         const uint32_t buf_size = 4096u;
@@ -673,6 +789,37 @@ int main(void)
         CHECK(gpu_image_view(gpu, bc1_img) != GPU_NULL_HANDLE, "BC1 image_view valid");
         gpu_image_destroy(gpu, bc1_img);
 
+        // 4b. D24S8 fallback image (Depth24Unorm_Stencil8 or Depth32Float_Stencil8) + Tier 1 storage image
+        s_gpu_image_desc d24_desc = {};
+        d24_desc.view_type = k_gpu_view_2d;
+        d24_desc.format = k_gpu_format_d24_unorm_s8_uint;
+        d24_desc.width = 64;
+        d24_desc.height = 64;
+        d24_desc.depth = 1;
+        d24_desc.mip_levels = 1;
+        d24_desc.array_layers = 1;
+        d24_desc.usage = k_gpu_image_depth_stencil_attachment | k_gpu_image_sampled;
+
+        s_gpu_image *d24_img = gpu_image_create(gpu, &d24_desc);
+        CHECK(d24_img != 0, "D24S8 s_gpu_image created (native or D32FS8 fallback)");
+        CHECK(gpu_image_sampled_view(gpu, d24_img) != GPU_NULL_HANDLE, "D24S8 sampled_view valid");
+        gpu_image_destroy(gpu, d24_img);
+
+        s_gpu_image_desc storage_desc = {};
+        storage_desc.view_type = k_gpu_view_2d;
+        storage_desc.format = k_gpu_format_r8g8b8a8_unorm;
+        storage_desc.width = 32;
+        storage_desc.height = 32;
+        storage_desc.depth = 1;
+        storage_desc.mip_levels = 1;
+        storage_desc.array_layers = 1;
+        storage_desc.usage = k_gpu_image_storage | k_gpu_image_sampled;
+
+        s_gpu_image *storage_img = gpu_image_create(gpu, &storage_desc);
+        CHECK(storage_img != 0, "RGBA8 storage s_gpu_image created");
+        CHECK(gpu_image_view(gpu, storage_img) != GPU_NULL_HANDLE, "RGBA8 storage image_view valid");
+        gpu_image_destroy(gpu, storage_img);
+
         // 5. Verify frame ring lifecycle works cleanly
         CHECK(gpu_frame_begin(gpu) == k_gpu_ok, "frame_begin returns k_gpu_ok");
         CHECK(gpu_frame_wait(gpu, gpu_frame_index(gpu)) == k_gpu_not_ready,
@@ -685,10 +832,13 @@ int main(void)
         gpu_get_stats(gpu, &stats);
         printf("Stats: allocations=%u immediate_submits=%u\n",
                stats.memory_allocations, stats.immediate_submits);
-        CHECK(stats.memory_allocations == 4u, "4 allocations recorded");
+        CHECK(stats.memory_allocations == 6u, "6 allocations recorded");
         CHECK(stats.immediate_submits == 2u, "2 immediate submits recorded");
 
         if (test_occlusion_queries(gpu) != 0)
+            return 1;
+
+        if (test_d24s8_fallback_render(gpu, selected_dev) != 0)
             return 1;
 
         gpu_backend_destroy(gpu);
