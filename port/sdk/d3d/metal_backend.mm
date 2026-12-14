@@ -659,11 +659,14 @@ struct s_metal_vertex_binding {
 };
 
 const uint32_t k_metal_occlusion_slots = 4096u;
+const uint32_t k_metal_occlusion_scratch_slot = k_metal_occlusion_slots - 1u;
+const uint32_t k_metal_occlusion_usable_slots = k_metal_occlusion_slots - 1u;
 const uint32_t k_metal_occlusion_records = 1024u;
 const uint32_t k_metal_occlusion_record_slots = 16u;
 
 struct s_metal_occlusion_record {
     uint32_t slots[k_metal_occlusion_record_slots];
+    uint32_t end_slots[k_metal_occlusion_record_slots];
     uint32_t slot_count;
 };
 
@@ -695,6 +698,7 @@ struct s_metal_state {
     id<MTLBinaryArchive> binary_archive;
     std::string binary_archive_path;
     std::string binary_archive_cache_tmp_path;
+    uint64_t binary_archive_loaded_size;
     bool binary_archive_dirty;
     uint32_t binary_archive_pending_adds;
     uint32_t binary_archive_quiet_frames;
@@ -722,6 +726,8 @@ struct s_metal_state {
     s_gpu_image *rendering_depth;
     uint32_t occlusion_active;
     uint32_t occlusion_running;
+    bool is_intel_gpu;
+    bool intel_visibility_counter_pair;
     uint32_t pipelines_created;
     s_gpu_stats stats;
 
@@ -839,14 +845,63 @@ id<MTLDevice> select_metal_device(const s_metal_state *m, const s_gpu_backend_cr
     NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
 
     int32_t requested_index = info != 0 ? info->device_index : -1;
+    const char *env_name = 0;
     const char *env_dev = getenv("HALO3_METAL_DEVICE");
+    if (env_dev != 0 && env_dev[0] != '\0') {
+        env_name = "HALO3_METAL_DEVICE";
+    } else if (requested_index < 0) {
+        const char *env_idx = getenv("HALO3_METAL_DEVICE_INDEX");
+        if (env_idx != 0 && env_idx[0] != '\0') {
+            env_name = "HALO3_METAL_DEVICE_INDEX";
+            env_dev = env_idx;
+        } else {
+            const char *env_gpu_idx = getenv("HALO3_GPU_DEVICE_INDEX");
+            if (env_gpu_idx != 0 && env_gpu_idx[0] != '\0') {
+                env_name = "HALO3_GPU_DEVICE_INDEX";
+                env_dev = env_gpu_idx;
+            }
+        }
+    }
+
     if (env_dev != 0 && env_dev[0] != '\0') {
         char *end = 0;
         long parsed = strtol(env_dev, &end, 10);
         if (end != env_dev && *end == '\0' && parsed >= 0 && parsed <= INT32_MAX) {
             requested_index = (int32_t)parsed;
         } else {
-            log_text(m, "metal: ignoring invalid HALO3_METAL_DEVICE='%s'", env_dev);
+            NSString *selector = [NSString stringWithUTF8String:env_dev];
+            if (selector != nil) {
+                if ([selector caseInsensitiveCompare:@"integrated"] == NSOrderedSame ||
+                    [selector caseInsensitiveCompare:@"lowpower"] == NSOrderedSame ||
+                    [selector caseInsensitiveCompare:@"low-power"] == NSOrderedSame ||
+                    [selector caseInsensitiveCompare:@"low_power"] == NSOrderedSame) {
+                    for (id<MTLDevice> dev in devices) {
+                        if (dev.isLowPower)
+                            return dev;
+                    }
+                    log_text(m, "metal: %s='%s' found no low-power Metal device", env_name, env_dev);
+                    return nil;
+                }
+                if ([selector caseInsensitiveCompare:@"discrete"] == NSOrderedSame) {
+                    for (id<MTLDevice> dev in devices) {
+                        if (!dev.isLowPower && !dev.isHeadless)
+                            return dev;
+                    }
+                    for (id<MTLDevice> dev in devices) {
+                        if (!dev.isLowPower)
+                            return dev;
+                    }
+                    log_text(m, "metal: %s='%s' found no discrete Metal device", env_name, env_dev);
+                    return nil;
+                }
+                for (id<MTLDevice> dev in devices) {
+                    if (dev.name != nil &&
+                        [dev.name rangeOfString:selector options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        return dev;
+                    }
+                }
+            }
+            log_text(m, "metal: ignoring invalid %s='%s'", env_name, env_dev);
         }
     }
 
@@ -1064,6 +1119,20 @@ bool persist_binary_archive_locked(s_metal_state *m)
                 }
                 return false;
             }
+            struct stat tmp_st = {};
+            const uint64_t tmp_size = (stat(tmpStr.c_str(), &tmp_st) == 0 && tmp_st.st_size > 0)
+                                          ? (uint64_t)tmp_st.st_size
+                                          : 0ull;
+            if (m->is_intel_gpu && m->binary_archive_loaded_size > 0ull &&
+                tmp_size < m->binary_archive_loaded_size) {
+                // Intel's MTLBinaryArchive serializeToURL only emits entries added since load/last-serialize;
+                // refuse to overwrite a larger loaded archive with a smaller delta.
+                unlink(tmpStr.c_str());
+                __atomic_store_n(&m->binary_archive_dirty, false, __ATOMIC_RELEASE);
+                m->binary_archive_pending_adds = 0u;
+                m->binary_archive_quiet_frames = 0u;
+                return false;
+            }
             if (rename(tmpStr.c_str(), m->binary_archive_path.c_str()) != 0) {
                 const int err_no = errno;
                 unlink(tmpStr.c_str());
@@ -1071,6 +1140,8 @@ bool persist_binary_archive_locked(s_metal_state *m)
                          tmpStr.c_str(), m->binary_archive_path.c_str(), err_no);
                 return false;
             }
+            if (tmp_size > 0ull)
+                m->binary_archive_loaded_size = tmp_size;
             // Rebind m->binary_archive to the permanent path: Apple's MTLBinaryArchive tracks
             // the URL of its previous serializeToURL target and fails subsequent serializations
             // if that temporary URL is renamed away or unlinked.
@@ -1104,6 +1175,7 @@ void init_binary_archive(s_metal_state *m, id<MTLDevice> dev, const struct s_gpu
     if (@available(macOS 11.0, *)) {
         bool explicit_env = false;
         m->binary_archive_path = resolve_binary_archive_path(&explicit_env);
+        m->binary_archive_loaded_size = 0ull;
         __atomic_store_n(&m->binary_archive_dirty, false, __ATOMIC_RELAXED);
         m->binary_archive_pending_adds = 0u;
         m->binary_archive_quiet_frames = 0u;
@@ -1132,6 +1204,7 @@ void init_binary_archive(s_metal_state *m, id<MTLDevice> dev, const struct s_gpu
             }
             log_text(m, "metal: loaded binary archive (%lld bytes) from %s",
                      (long long)st.st_size, m->binary_archive_path.c_str());
+            m->binary_archive_loaded_size = (uint64_t)st.st_size;
             return arch;
         };
 
@@ -1264,6 +1337,33 @@ void mark_serial_completed(s_metal_state *m, uint32_t serial)
     }
 }
 
+uint64_t sum_occlusion_record(const s_metal_state *m, const s_metal_frame &frame,
+                              const s_metal_occlusion_record &rec)
+{
+    if (frame.visibility_buf == nil || frame.visibility_buf.contents == 0)
+        return 0u;
+    const uint64_t *slot_values = (const uint64_t *)frame.visibility_buf.contents;
+    uint64_t total = 0u;
+    const uint32_t sc = rec.slot_count <= k_metal_occlusion_record_slots
+                            ? rec.slot_count
+                            : k_metal_occlusion_record_slots;
+    for (uint32_t s = 0u; s < sc; s++) {
+        const uint32_t slot = rec.slots[s];
+        if (slot >= k_metal_occlusion_usable_slots)
+            continue;
+        if (m->intel_visibility_counter_pair) {
+            const uint32_t end_slot = rec.end_slots[s];
+            if (end_slot < k_metal_occlusion_usable_slots) {
+                // Intel Gen9 Metal writes -PS_DEPTH_COUNT at Counting begin without adding +PS_DEPTH_COUNT on Disabled.
+                total += (slot_values[slot] - slot_values[end_slot]);
+            }
+        } else {
+            total += slot_values[slot];
+        }
+    }
+    return total;
+}
+
 void occlusion_resume(s_metal_state *m)
 {
     if (m == 0 || m->occlusion_active == 0u || m->occlusion_running != 0u)
@@ -1274,12 +1374,15 @@ void occlusion_resume(s_metal_state *m)
     if (frame.visibility_buf == nil || m->occlusion_active > frame.occlusion_records)
         return;
     s_metal_occlusion_record &record = frame.records[m->occlusion_active - 1u];
-    if (frame.occlusion_slots >= k_metal_occlusion_slots ||
+    const uint32_t needed_slots = m->intel_visibility_counter_pair ? 2u : 1u;
+    if (frame.occlusion_slots + needed_slots > k_metal_occlusion_usable_slots ||
         record.slot_count >= k_metal_occlusion_record_slots) {
         return;
     }
     const uint32_t slot = frame.occlusion_slots++;
-    record.slots[record.slot_count++] = slot;
+    record.slots[record.slot_count] = slot;
+    record.end_slots[record.slot_count] = k_metal_occlusion_scratch_slot;
+    record.slot_count++;
     [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeCounting
                                     offset:(NSUInteger)slot * sizeof(uint64_t)];
     m->occlusion_running = slot + 1u;
@@ -1289,8 +1392,24 @@ void occlusion_suspend(s_metal_state *m)
 {
     if (m == 0 || m->occlusion_running == 0u)
         return;
-    if (m->encoder_kind == k_encoder_render && m->render_enc != nil)
-        [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0u];
+    if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
+        if (m->intel_visibility_counter_pair) {
+            s_metal_frame &frame = m->frames[m->frame_index];
+            if (m->occlusion_active > 0u && m->occlusion_active <= frame.occlusion_records) {
+                s_metal_occlusion_record &record = frame.records[m->occlusion_active - 1u];
+                if (record.slot_count > 0u && frame.occlusion_slots < k_metal_occlusion_usable_slots) {
+                    const uint32_t end_slot = frame.occlusion_slots++;
+                    record.end_slots[record.slot_count - 1u] = end_slot;
+                    [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeCounting
+                                                    offset:(NSUInteger)end_slot * sizeof(uint64_t)];
+                }
+            }
+            [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeDisabled
+                                            offset:(NSUInteger)k_metal_occlusion_scratch_slot * sizeof(uint64_t)];
+        } else {
+            [m->render_enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0u];
+        }
+    }
     m->occlusion_running = 0u;
 }
 
@@ -3902,27 +4021,16 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         if (f.serial != 0u)
             mark_serial_completed(m, f.serial);
         if (f.visibility_buf != nil && f.visibility_buf.contents != 0) {
-            const uint64_t *slot_values = (const uint64_t *)f.visibility_buf.contents;
             const uint32_t rec_count =
                 f.occlusion_records <= k_metal_occlusion_records ? f.occlusion_records : k_metal_occlusion_records;
-            for (uint32_t r = 0u; r < rec_count; r++) {
-                const s_metal_occlusion_record &rec = f.records[r];
-                uint64_t total = 0u;
-                const uint32_t sc = rec.slot_count <= k_metal_occlusion_record_slots
-                                        ? rec.slot_count
-                                        : k_metal_occlusion_record_slots;
-                for (uint32_t s = 0u; s < sc; s++) {
-                    const uint32_t slot = rec.slots[s];
-                    if (slot < k_metal_occlusion_slots)
-                        total += slot_values[slot];
-                }
-                f.results[r] = total;
-            }
+            for (uint32_t r = 0u; r < rec_count; r++)
+                f.results[r] = sum_occlusion_record(m, f, f.records[r]);
             f.result_count = rec_count;
             f.results_serial = f.serial;
             if (f.occlusion_slots > 0u) {
                 const uint32_t clear_slots =
-                    f.occlusion_slots <= k_metal_occlusion_slots ? f.occlusion_slots : k_metal_occlusion_slots;
+                    f.occlusion_slots <= k_metal_occlusion_usable_slots ? f.occlusion_slots
+                                                                        : k_metal_occlusion_usable_slots;
                 memset(f.visibility_buf.contents, 0, (size_t)clear_slots * sizeof(uint64_t));
             }
         } else {
@@ -5496,19 +5604,8 @@ int op_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_t record, ui
             frame.visibility_buf.contents == 0) {
             return 1;
         }
-        const s_metal_occlusion_record &rec = frame.records[record];
-        const uint64_t *slot_values = (const uint64_t *)frame.visibility_buf.contents;
-        uint64_t total = 0u;
-        const uint32_t sc = rec.slot_count <= k_metal_occlusion_record_slots
-                                ? rec.slot_count
-                                : k_metal_occlusion_record_slots;
-        for (uint32_t s = 0u; s < sc; s++) {
-            const uint32_t slot = rec.slots[s];
-            if (slot < k_metal_occlusion_slots)
-                total += slot_values[slot];
-        }
         if (out_samples != 0)
-            *out_samples = total;
+            *out_samples = sum_occlusion_record(m, frame, frame.records[record]);
         return 1;
     }
     return 1;
@@ -6024,6 +6121,9 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
             return k_gpu_unsupported;
         }
         m->device = dev;
+        m->is_intel_gpu =
+            (dev.name != nil && [dev.name rangeOfString:@"Intel" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        m->intel_visibility_counter_pair = m->is_intel_gpu;
 
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (queue == nil) {
@@ -6076,12 +6176,13 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
                 metal_gpu_backend_set_layer(&self->base, minfo->ca_metal_layer);
         }
 
-        log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, BDA=%u, BC=%u, D24S8=%u)",
+        log_text(m, "metal: %s (Metal %u.%u, %s, argbuf tier %u, rwTier %u, BDA=%u, BC=%u, D24S8=%u)",
                  self->base.caps.device_name,
                  self->base.caps.api_major,
                  self->base.caps.api_minor,
                  dev.isLowPower ? "low-power" : "discrete",
                  (unsigned)dev.argumentBuffersSupport + 1u,
+                 (unsigned)dev.readWriteTextureSupport,
                  self->base.caps.buffer_device_address,
                  (unsigned)dev.supportsBCTextureCompression,
                  (unsigned)dev.isDepth24Stencil8PixelFormatSupported);
