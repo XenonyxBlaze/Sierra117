@@ -327,6 +327,228 @@ static int test_binary_archive_persistence(void)
     return 0;
 }
 
+struct s_archive_log_capture
+{
+    uint32_t serialize_error_count;
+};
+
+static void archive_capture_log(void *context, const char *text)
+{
+    if (text == 0)
+        return;
+    s_archive_log_capture *cap = (s_archive_log_capture *)context;
+    if (cap != 0 &&
+        (strstr(text, "serializeToURL error") != 0 || strstr(text, "serializeToURL failed") != 0)) {
+        cap->serialize_error_count++;
+    }
+    fprintf(stdout, "[backend] %s", text);
+}
+
+static int test_binary_archive_depth_only_zero_errors(void)
+{
+    if (@available(macOS 11.0, *)) {
+        static const char k_shaders_msl[] =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct VsOut { float4 pos [[position]]; };\n"
+            "vertex VsOut depth_only_vs(uint vid [[vertex_id]]) {\n"
+            "    VsOut o;\n"
+            "    o.pos = float4(vid == 0 ? 0.0 : 1.0, vid == 2 ? 1.0 : 0.0, 0.5, 1.0);\n"
+            "    return o;\n"
+            "}\n"
+            "fragment void depth_only_fs() {}\n"
+            "fragment float4 color_fs() { return float4(0.25, 0.5, 0.75, 1.0); }\n";
+
+        const char *old_archive = getenv("HALO3_METAL_ARCHIVE");
+        const bool had_archive = (old_archive != 0);
+        std::string saved_archive = had_archive ? old_archive : "";
+
+        const char *old_cache = getenv("HALO3_PIPELINE_CACHE");
+        const bool had_cache = (old_cache != 0);
+        std::string saved_cache = had_cache ? old_cache : "";
+
+        NSString *nsPath = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_pso_depth_only_test_%d.metallib",
+                                                                      (int)getpid()]];
+        const char *archivePath = nsPath.UTF8String;
+        std::string tmpSibling = std::string(archivePath) + ".tmp." + std::to_string((unsigned long)getpid());
+        unlink(archivePath);
+        unlink(tmpSibling.c_str());
+
+        auto cleanup = [&]() {
+            unlink(archivePath);
+            unlink(tmpSibling.c_str());
+            restore_env("HALO3_METAL_ARCHIVE", saved_archive.c_str(), had_archive);
+            restore_env("HALO3_PIPELINE_CACHE", saved_cache.c_str(), had_cache);
+        };
+
+        setenv("HALO3_METAL_ARCHIVE", archivePath, 1);
+        setenv("HALO3_PIPELINE_CACHE", "1", 1);
+
+        s_archive_log_capture cap = {};
+        s_gpu_backend_create_info info = {};
+        info.application_name = "halo3_metal_archive_depth_only_test";
+        info.window_system = k_gpu_window_system_none;
+        info.frames_in_flight = 2;
+        info.device_index = -1;
+        info.log = archive_capture_log;
+        info.log_context = &cap;
+
+        s_gpu_backend *gpu = 0;
+        if (metal_gpu_backend_create(&info, &gpu) != k_gpu_ok || gpu == 0) {
+            cleanup();
+            CHECK(false, "depth-only archive test backend create failed");
+        }
+
+        gpu_shader sh = metal_shader_create_msl(gpu, k_shaders_msl, sizeof(k_shaders_msl) - 1u, 0);
+        if (sh == GPU_NULL_HANDLE) {
+            gpu_backend_destroy(gpu);
+            cleanup();
+            CHECK(false, "depth-only archive test shader create failed");
+        }
+
+        // 1) Eligible color render PSO so the archive has entries to serialize.
+        s_gpu_shader_stage color_stages[2] = {};
+        color_stages[0].stage = k_gpu_stage_vertex;
+        color_stages[0].module = sh;
+        color_stages[0].entry = "depth_only_vs";
+        color_stages[1].stage = k_gpu_stage_fragment;
+        color_stages[1].module = sh;
+        color_stages[1].entry = "color_fs";
+
+        s_gpu_graphics_state color_state = {};
+        color_state.topology = k_gpu_topology_triangle_list;
+        color_state.cull_mode = k_gpu_cull_none;
+        color_state.front_face = k_gpu_front_face_clockwise;
+        color_state.sample_count = 1u;
+        color_state.color_attachment_count = 1u;
+        color_state.color_formats[0] = k_gpu_format_r8g8b8a8_unorm;
+        color_state.blend[0].write_mask = GPU_COLOR_WRITE_ALL;
+        s_gpu_pipeline *color_pipe =
+            gpu_graphics_pipeline_create_stages(gpu, color_stages, 2u, GPU_NULL_HANDLE, &color_state, 0u);
+        if (color_pipe == 0) {
+            metal_shader_destroy(gpu, sh);
+            gpu_backend_destroy(gpu);
+            cleanup();
+            CHECK(false, "depth-only archive test color PSO failed");
+        }
+
+        size_t size_color_only = 0u;
+        if (gpu_get_pipeline_cache(gpu, 0, &size_color_only) != k_gpu_ok || size_color_only == 0u) {
+            gpu_pipeline_destroy(gpu, color_pipe);
+            metal_shader_destroy(gpu, sh);
+            gpu_backend_destroy(gpu);
+            cleanup();
+            CHECK(false, "depth-only archive test baseline cache size failed");
+        }
+
+        // 2) Depth-only render PSO with non-nil fragment function (colorAttachments[0].pixelFormat == Invalid).
+        s_gpu_shader_stage depth_stages[2] = {};
+        depth_stages[0].stage = k_gpu_stage_vertex;
+        depth_stages[0].module = sh;
+        depth_stages[0].entry = "depth_only_vs";
+        depth_stages[1].stage = k_gpu_stage_fragment;
+        depth_stages[1].module = sh;
+        depth_stages[1].entry = "depth_only_fs";
+
+        s_gpu_graphics_state depth_state = {};
+        depth_state.topology = k_gpu_topology_triangle_list;
+        depth_state.cull_mode = k_gpu_cull_none;
+        depth_state.front_face = k_gpu_front_face_clockwise;
+        depth_state.sample_count = 1u;
+        depth_state.color_attachment_count = 0u;
+        depth_state.depth_format = k_gpu_format_d32_sfloat_s8_uint;
+        depth_state.stencil_format = k_gpu_format_d32_sfloat_s8_uint;
+        depth_state.depth_test = 1u;
+        depth_state.depth_write = 1u;
+        depth_state.depth_compare = k_gpu_compare_less_equal;
+        s_gpu_pipeline *depth_pipe =
+            gpu_graphics_pipeline_create_stages(gpu, depth_stages, 2u, GPU_NULL_HANDLE, &depth_state, 0u);
+        if (depth_pipe == 0) {
+            gpu_pipeline_destroy(gpu, color_pipe);
+            metal_shader_destroy(gpu, sh);
+            gpu_backend_destroy(gpu);
+            cleanup();
+            CHECK(false, "depth-only archive test depth-only PSO failed");
+        }
+
+        // 3) Zero-color-write render PSO with non-nil fragment function (writeMask == MTLColorWriteMaskNone).
+        s_gpu_graphics_state mask_none_state = {};
+        mask_none_state.topology = k_gpu_topology_triangle_list;
+        mask_none_state.cull_mode = k_gpu_cull_none;
+        mask_none_state.front_face = k_gpu_front_face_clockwise;
+        mask_none_state.sample_count = 1u;
+        mask_none_state.color_attachment_count = 1u;
+        mask_none_state.color_formats[0] = k_gpu_format_r8g8b8a8_unorm;
+        mask_none_state.blend[0].enable = 1u;
+        mask_none_state.blend[0].write_mask = 0u;
+        mask_none_state.depth_format = k_gpu_format_d32_sfloat_s8_uint;
+        mask_none_state.stencil_format = k_gpu_format_d32_sfloat_s8_uint;
+        mask_none_state.depth_test = 1u;
+        mask_none_state.depth_write = 1u;
+        mask_none_state.depth_compare = k_gpu_compare_less_equal;
+        s_gpu_pipeline *mask_none_pipe =
+            gpu_graphics_pipeline_create_stages(gpu, depth_stages, 2u, GPU_NULL_HANDLE, &mask_none_state, 0u);
+        if (mask_none_pipe == 0) {
+            gpu_pipeline_destroy(gpu, depth_pipe);
+            gpu_pipeline_destroy(gpu, color_pipe);
+            metal_shader_destroy(gpu, sh);
+            gpu_backend_destroy(gpu);
+            cleanup();
+            CHECK(false, "depth-only archive test zero-color-write PSO failed");
+        }
+
+        size_t cache_size = 0;
+        const gpu_result cache_res = gpu_get_pipeline_cache(gpu, 0, &cache_size);
+        std::string selected_name = gpu_caps(gpu)->device_name;
+
+        gpu_pipeline_destroy(gpu, mask_none_pipe);
+        gpu_pipeline_destroy(gpu, depth_pipe);
+        gpu_pipeline_destroy(gpu, color_pipe);
+        metal_shader_destroy(gpu, sh);
+        gpu_backend_destroy(gpu);
+
+        if (cache_res != k_gpu_ok || cache_size == 0u) {
+            cleanup();
+            CHECK(false, "depth-only archive test gpu_get_pipeline_cache succeeded");
+        }
+        if (cache_size != size_color_only) {
+            cleanup();
+            CHECK(false, "depth-only and zero-color-write PSOs were excluded from binary archive");
+        }
+        if (cap.serialize_error_count != 0u) {
+            cleanup();
+            CHECK(false, "MTLBinaryArchive serialized with 0 serializeToURL error logs");
+        }
+
+        struct stat st = {};
+        if (stat(archivePath, &st) != 0 || st.st_size <= 0) {
+            cleanup();
+            CHECK(false, "depth-only archive test wrote non-empty .metallib");
+        }
+        if (stat(tmpSibling.c_str(), &st) == 0) {
+            cleanup();
+            CHECK(false, "no leftover .tmp archive file after serialization");
+        }
+
+        id<MTLDevice> dev = find_metal_device_by_name(selected_name.c_str());
+        CHECK(dev != nil, "MTLDevice selection succeeded");
+        MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
+        bad.url = [NSURL fileURLWithPath:nsPath];
+        NSError *archErr = nil;
+        id<MTLBinaryArchive> loaded = [dev newBinaryArchiveWithDescriptor:bad error:&archErr];
+        if (loaded == nil || archErr != nil) {
+            cleanup();
+            CHECK(false, "depth-only archive test .metallib opens cleanly");
+        }
+
+        cleanup();
+        printf("PASS: MTLBinaryArchive depth-only + zero-color-write PSO serialization logged 0 errors (%zu bytes)\n",
+               cache_size);
+    }
+    return 0;
+}
+
 static int test_occlusion_queries(s_gpu_backend *gpu)
 {
     static const char k_occ_msl[] =
@@ -844,6 +1066,9 @@ int main(void)
         gpu_backend_destroy(gpu);
 
         if (test_binary_archive_persistence() != 0)
+            return 1;
+
+        if (test_binary_archive_depth_only_zero_errors() != 0)
             return 1;
 
         printf("PASS: Metal 3 backend smoke test completed cleanly\n");
