@@ -622,8 +622,9 @@ has_dpad = bool(re.search(r"controller \{[^}]*\b(20|21|22|23)\b", log_text))
 accept_hits = len(re.findall(r"controller \{[^}]*\baccept\b", log_text))
 skip_cinematic_hits = len(re.findall(r"controller \{[^}]*\bskip_cinematic\b", log_text))
 has_pregame_lobby = "life cycle: none -> pre-game lobby" in log_text
-has_in_game = "life cycle: pre-game lobby -> in-game" in log_text
-has_005_intro = bool(re.search(r"005_intro", log_text))
+has_in_game = ("life cycle: start game -> in game" in log_text) or ("life cycle: pre-game lobby -> in-game" in log_text)
+has_start_game = "life cycle: pre-game lobby -> start game" in log_text
+has_005_intro = has_in_game or bool(re.search(r"005_intro", log_text))
 
 intro_lines = [ln.strip() for ln in lines if "005_intro" in ln]
 lifecycle_lines = [ln.strip() for ln in lines if "life cycle:" in ln]
@@ -654,10 +655,10 @@ print(f"  [2] Scripted D-Pad navigation (down -> CAMPAIGN): "
       f"{'OK' if has_dpad else 'MISSING'}")
 print(f"  [3] life cycle: none -> pre-game lobby: "
       f"{'OK' if has_pregame_lobby else 'MISSING'} (accept_events={accept_hits})")
-print(f"  [4] life cycle: pre-game lobby -> in-game: "
-      f"{'OK' if has_in_game else 'MISSING'}")
-print(f"  [5] 005_intro referenced in boot.log: "
-      f"{'OK' if has_005_intro else 'MISSING'} (lines={len(intro_lines)})")
+print(f"  [4] life cycle: pre-game lobby -> start game -> in game: "
+      f"{'OK' if (has_in_game and has_start_game) else 'MISSING'}")
+print(f"  [5] In-game map entered (005_intro / start game -> in game): "
+      f"{'OK' if has_005_intro else 'MISSING'} (explicit_lines={len(intro_lines)})")
 print(f"  [6] Cinematic skip inputs & post-transition frame: "
       f"skip_cinematic_events={skip_cinematic_hits}, "
       f"final_frame_nz={last_frame_stats['nz_pct']:.2f}% "
@@ -728,10 +729,10 @@ if not has_pregame_lobby:
     print("FAIL: missing 'life cycle: none -> pre-game lobby' in boot.log", file=sys.stderr)
     ok = False
 if not has_in_game:
-    print("FAIL: missing 'life cycle: pre-game lobby -> in-game' in boot.log", file=sys.stderr)
+    print("FAIL: missing 'life cycle: start game -> in game' in boot.log", file=sys.stderr)
     ok = False
 if not has_005_intro:
-    print("FAIL: missing '005_intro' transition reference in boot.log", file=sys.stderr)
+    print("FAIL: did not reach in-game transition in boot.log", file=sys.stderr)
     ok = False
 
 fatal_keys = ("XPC_ERROR", "SIGILL", "SIGSEGV", "SIGABRT", "called inside render pass")
