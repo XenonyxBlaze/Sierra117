@@ -277,7 +277,120 @@ static int port_ini_has_display_override(const char *path)
     return has_res_scale || has_custom_res;
 }
 
+static int port_env_missing_or_empty(const char *name)
+{
+    const char *v = getenv(name);
+    return v == 0 || v[0] == 0;
+}
+
+static void port_setenv_default(const char *name, const char *value)
+{
+    if (name == 0 || value == 0 || value[0] == 0)
+        return;
+    const char *cur = getenv(name);
+    if (cur != 0) {
+        if (cur[0] != 0)
+            return;
+        (void)unsetenv(name);
+    }
+    (void)setenv(name, value, 0);
+}
+
+static int port_derive_sidecar_h3msl(const char *pack_path, char *out, size_t cap)
+{
+    if (pack_path == 0 || pack_path[0] == 0 || cap == 0)
+        return 0;
+    const char *slash = strrchr(pack_path, '/');
+    const char *dot = strrchr(pack_path, '.');
+    int n = 0;
+    if (dot != 0 && (slash == 0 || dot > slash)) {
+        const size_t stem_len = (size_t)(dot - pack_path);
+        if (stem_len >= cap)
+            return 0;
+        n = snprintf(out, cap, "%.*s.h3msl", (int)stem_len, pack_path);
+    } else {
+        n = snprintf(out, cap, "%s.h3msl", pack_path);
+    }
+    return n > 0 && (size_t)n < cap;
+}
+
+static void port_probe_shader_pack_env(const char *env_name,
+                                       const char *unified_rel,
+                                       const char *home_rel,
+                                       const char *fallback_rel,
+                                       const char *home,
+                                       int has_home)
+{
+    if (port_file_exists_reg(unified_rel)) {
+        port_setenv_default(env_name, unified_rel);
+        return;
+    }
+    if (has_home) {
+        char home_path[PATH_MAX];
+        const int n = snprintf(home_path, sizeof(home_path), "%s/%s", home, home_rel);
+        if (n > 0 && (size_t)n < sizeof(home_path) && port_file_exists_reg(home_path)) {
+            port_setenv_default(env_name, home_path);
+            return;
+        }
+    }
+    if (port_file_exists_reg(fallback_rel))
+        port_setenv_default(env_name, fallback_rel);
+}
+
+// Populate HALO3_DISC, HALO3_SHADER_PACK, and HALO3_SHADER_PACK_MSL defaults via setenv(..., 0)
+// when unset/empty. When HALO3_SHADER_PACK is explicitly set by the caller and HALO3_SHADER_PACK_MSL
+// is not, only pair a matching side-by-side <pack_without_ext>.h3msl so we never mix packs.
+static void port_auto_discover_env(void)
+{
+    const char *home = getenv("HOME");
+    const int has_home = (home != 0 && home[0] != 0);
+
+    if (port_env_missing_or_empty("HALO3_DISC")) {
+        if (port_file_exists_reg("./local/disc/default.xex")) {
+            port_setenv_default("HALO3_DISC", "./local/disc");
+        } else if (has_home) {
+            char disc_dir[PATH_MAX];
+            char disc_xex[PATH_MAX];
+            const int nd = snprintf(disc_dir, sizeof(disc_dir),
+                                    "%s/Library/Application Support/halo3/disc", home);
+            const int nx = snprintf(disc_xex, sizeof(disc_xex),
+                                    "%s/Library/Application Support/halo3/disc/default.xex", home);
+            if (nd > 0 && (size_t)nd < sizeof(disc_dir) &&
+                nx > 0 && (size_t)nx < sizeof(disc_xex) &&
+                port_file_exists_reg(disc_xex)) {
+                port_setenv_default("HALO3_DISC", disc_dir);
+            }
+        }
+    }
+
+    const int pack_was_explicit = !port_env_missing_or_empty("HALO3_SHADER_PACK");
+    if (!pack_was_explicit) {
+        port_probe_shader_pack_env("HALO3_SHADER_PACK",
+                                   "./build/shader-sweep-all/halo3_shaders.pack",
+                                   "Library/Application Support/halo3/shaders/halo3_shaders.pack",
+                                   "./build/shader-sweep/mainmenu.pack",
+                                   home, has_home);
+    }
+
+    if (port_env_missing_or_empty("HALO3_SHADER_PACK_MSL")) {
+        const char *pack_path = getenv("HALO3_SHADER_PACK");
+        char sidecar[PATH_MAX];
+        if (pack_path != 0 && pack_path[0] != 0 &&
+            port_derive_sidecar_h3msl(pack_path, sidecar, sizeof(sidecar)) &&
+            port_file_exists_reg(sidecar)) {
+            port_setenv_default("HALO3_SHADER_PACK_MSL", sidecar);
+        } else if (!pack_was_explicit) {
+            port_probe_shader_pack_env("HALO3_SHADER_PACK_MSL",
+                                       "./build/shader-sweep-all/halo3_shaders.h3msl",
+                                       "Library/Application Support/halo3/shaders/halo3_shaders.h3msl",
+                                       "./build/shader-sweep/mainmenu.h3msl",
+                                       home, has_home);
+        }
+    }
+}
+
 // Before the game's static constructors: the crash handler first, so poisoned data faults are reported by name;
+// then auto-discover HALO3_DISC / HALO3_SHADER_PACK / HALO3_SHADER_PACK_MSL defaults (preserving explicit env);
 // then default HALO3_RES_SCALE=2 (2304x1280, ~1440p) when neither env nor an existing halo3.ini sets res_scale
 // or a custom resolution, avoiding Xbox 640p pixelation while preserving port_config_init() precedence (where
 // env overrides halo3.ini, and halo3.ini overrides compiled fallbacks). On a first-boot interactive launch with
@@ -288,6 +401,7 @@ __attribute__((constructor(101))) static void port_early_initialize(void)
 {
     port_install_crash_handler();
     port_protect_poisoned_data();
+    port_auto_discover_env();
 
     int first_boot_interactive = 0;
     if (getenv("HALO3_RES_SCALE") == 0 && getenv("HALO3_RESOLUTION") == 0) {
