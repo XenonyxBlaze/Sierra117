@@ -58,6 +58,8 @@ _memmove ___ms_memmove
 _memset ___ms_memset
 _pow ___ms_pow
 _powf ___ms_powf
+_port_live_user_signed_in ___ms_port_live_user_signed_in
+_port_storage_data_file ___ms_port_storage_data_file
 _qsort ___ms_qsort
 _realloc ___ms_realloc
 _sin ___ms_sin
