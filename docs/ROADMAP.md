@@ -1,0 +1,102 @@
+# Phased Roadmap to Native Halo 3 Gameplay on macOS
+
+Each phase has concrete deliverables and an objective exit gate before advancing.
+
+---
+
+## Phase 0 — Feasibility Spikes & Toolchain Setup *(Completed)*
+**Goal:** Prove the three riskiest platform assumptions on this exact Intel `x86_64` + AMD Radeon Pro 5300M machine before porting any game code.
+
+- **Deliverables:**
+  - [x] `spikes/01_msabi_macho_spike.sh` — Multi-TU MS-ABI C++ (virtual tables, inline coalescing, LLP64 `sizeof(long)==4`, static constructor order) → LLVM IR COMDAT strip → Mach-O link with native Darwin C host.
+  - [x] `spikes/02_metal_caps_probe.swift` — Full Metal 3 capability & VRAM inventory on Radeon Pro 5300M and Intel UHD 630.
+  - [x] `spikes/03_mach_vm_alias_spike.c` — 4 GiB virtual window reservation + 3-view `mach_vm_remap` physical memory aliasing (`0xA0000000`, `0xC0000000`, `0xE0000000 + 0x1000`).
+  - [x] Install/verify core Xcode/CMake/Ninja/Python tools and extract retail Halo 3 `.iso` into `local/disc/` (`default.xex` SHA-1 `927a8c49062a55179d84116e33f8a5a0b3db13c1` verified via `tools/xiso.py` + `tools/verify_disc.sh`).
+  - [x] Install MacPorts dependencies (`SDL3`, `odin`, `spirv-cross`, `shaderc`, `MoltenVK`, `llvm-22`) and build native `xex2pe`, `datagen`, `stubgen`, `shaderpack`.
+- **Exit Gate:** All 3 spikes pass with exit code `0`, and native tools + `SDL3` + `spirv-cross` build & run tests cleanly.
+
+---
+
+## Phase 1 — MS-ABI Mach-O Build System & Linker (`halo3_game` + `stubgen`) *(In Progress)*
+**Goal:** Compile all 1,097 `tu/*.cpp` units and `port/sdk/*/*.cpp` to Mach-O objects on macOS and complete the stage-1 link against stubbed runtime symbols.
+
+- **Deliverables:**
+  - [x] CMake toolchain file `cmake/toolchains/x86_64-apple-darwin.cmake`.
+  - [x] Automated `tools/ms-macho-compile.sh` wrapper (LLP64 IR + `-femulated-tls` + COFF section rewrite + COMDAT strip → Mach-O `.o`) + `emutls_darwin.c` verified in `tests/test_emutls.sh`.
+  - [x] Full 1,097-TU Mach-O compile sweep (`tools/sweep_all_tus.sh`): **1,097 / 1,097 passed** in 87.38s (`-P16`).
+  - [x] `ms_libc_darwin64.map` + `libc_msabi_darwin.c` + `crt_darwin.c` + `entry_darwin.c`.
+  - [x] `tools/stubgen_macho64.py` + native `datagen` + `xex2pe` (`local/reference/default.pe` extracted).
+  - [x] Full `tools/build_stage1_darwin.sh` linking **1,211 / 1,211** objects (`game`: 1,093, `sdk`: 25, `extra`: 9, `runtime`: 69, `data`: 4, `gpu`: 10, `gpu_mm`: 1) into `build/halo3` (`Mach-O 64-bit executable x86_64`, `-lz`, `HALO3_HAS_HELPERS_MSL=1`, **0 stubs**).
+- **Exit Gate:** `halo3` Mach-O executable links with **0 stubs** and `-Wl,-pagezero_size,0x10000`, boots cleanly into Halo 3, loads `mainmenu.pack` + `mainmenu.h3msl`, creates cache/save files under `$HOME/Library/Application Support/halo3`, and dumps `29` `1152x640` frames in 10s!
+
+---
+
+## Phase 2 — Darwin Kernel, Fibers, Memory, Storage & Audio (Headless Boot) *(In Progress)*
+**Goal:** Boot the native Halo 3 executable on macOS through initialization, `.map` loading/byte-swapping, and main-loop ticking without graphics (`null_device` / headless).
+
+- **Deliverables:**
+  - [x] `fibers_darwin.c`: `x86_64` naked-asm `port_fiber_swap` + `mmap` stacks + guard pages (verified in `tests/run_darwin_core_tests.sh`).
+  - [x] `time_darwin.c`: 50 MHz `clock_gettime(CLOCK_MONOTONIC)` + `QOS_CLASS_USER_INTERACTIVE` pacing (verified).
+  - [x] Core runtime/kernel files: `config_darwin.c`, `gpu_host_darwin.c`, `crash_darwin.c`, `vulkan_host_darwin.c`, `locale_darwin.c`, `futex_darwin.h` (`<os/os_sync_wait_on_address.h>`), `storage_darwin.c`, `minidump_darwin.c` (all verified).
+  - [x] `audio_darwin.c` (SDL3 `AudioStream`) + `sdl3_window_darwin.{h,c}` (`CAMetalLayer` view) verified in `tests/run_darwin_c2_tests.sh`.
+  - [x] `kernel_darwin.c` (2,221 LOC; `os_sync` futex + `mach_vm_remap` physical pool, 0-diff `PORT_MS_ABI` exports), `ms_printf_darwin.c`, `hd_font_darwin.c`, `zlib_heap.h`, and all 9 window/display/input/online/xam/xhv Darwin modules (**27/27** compiled `-Wall -Wextra -Werror`).
+  - [x] Headless boot creates real `cache0/` + `cache1/` files and runs Metal 3 frame loop cleanly past 10s (`29` frames dumped).
+  - [x] Verify steady 30/60 Hz tick loop & non-black rendered pixels in Cycle 6 (413 frames in 20s / 750 frames in 45s; Halo 3 splash, Microsoft Game Studios intro, and Bungie logo rendered in full color).
+  - Optional: Bring up `halo-3-recomp` on macOS in parallel (1–2 week spike) as a visual/gameplay oracle.
+- **Exit Gate:** Headless `halo3` loads `mainmenu.map` + `shared.map`, passes tag/resource validation, plays menu audio, and ticks steadily at 30/60 Hz with zero crashes.
+
+---
+
+## Phase 3 — Shader Translation (`shaderpack` → MSL) & Native Metal 3 Bring-Up *(In Progress)*
+**Goal:** Render the Main Menu (`mainmenu.map`) and enter a playable Campaign / Custom Games map on the AMD Radeon Pro 5300M using `metal_backend.mm`.
+
+- **Deliverables:**
+  - [x] `shaderpack` MSL pipeline (`SPIRV-Cross`): **11/11** helper shaders, **583/583** non-GS `mainmenu.map` shaders, and **1,179/1,179** non-GS `010_jungle.map` shaders validated; `shader_pack_msl.{h,cpp}` + `shader_pack_msl_bridge.{h,cpp}` verified (`010_jungle` tessellation module `1036` fixed).
+  - [x] `metal_backend.mm` implementing `gpu_backend.h`: frame ring, command buffers, dynamic render passes, `CAMetalLayer` swapchain, `[[function_constant(0)]]` alpha test, `(set, binding)` remap, and **all 6/6 EDRAM/PWL/gamma/resolve/depth compute helper ops** verified on AMD Radeon Pro 5300M.
+  - [x] `D3DPT_RECTLIST` expansion + Tier 2 `MTLBuffer.gpuAddress` (BDA) + AMD RDNA1 `libAMDIL902.dylib` `rewrite_msl_bda_structs` XPC crash fix (Cycle 6 — **0 XPC errors, 0 pipeline failures, 0 `RECTLIST` skips**; crisp retail splash, Microsoft Game Studios, and Bungie intro frames verified).
+  - [x] Fix mid-render-pass `cmd_copy_image` / `cmd_pack_depth_stencil` / `cmd_convert_pwl`, headless `SIGTERM`, and packed 16-bit texture fallback; **full real-time 3D `mainmenu.map` rendered cleanly on Metal 3** (Cycle 7 — `10` log lines, `0` XPC, `0` mid-pass, `0` crashes, `NONZERO_FRAMES=81/82`, `010_jungle.h3msl` PSO sweep **100% PASS**).
+  - [x] Boot `010_jungle.map` (Sierra 117), live interactive SDL3 window playtest (`CAMPAIGN LOBBY` nav + Cocoa window), standalone Metal 3 water tessellation (`1036`), and atomic `MTLBinaryArchive` PSO cache (Cycle 8).
+  - [x] Fix Cocoa Thread-0 `CFRunLoop` + `dispatch_sync_f` SDL3 window/input, headless audio mute, `libusb-1.0` PowerA/Xbox GIP XInput, Metal 3 water tessellation (`caps->tessellation = 1`), and render **full 3D playable Sierra 117 (`010_jungle.map`)** + **60s live windowed verification** (Cycle 9 — `NONZERO_FRAMES=20/21` on `010_jungle`, `132/139` windowed, `0` XPC/crashes).
+  - [x] Guard `MTLBinaryArchive` against `vertexFunction == nil` tessellation PSOs, implement Metal 3 `MTLVisibilityResultModeCounting` occlusion queries, fix sampler `lodMaxClamp`, and default `HALO3_RES_SCALE=2` (`2304x1280`) with Retina HiDPI `CAMetalLayer` extents (Cycle 10 — `2304x1280` Sierra 117 verified with `0` occlusion/XPC/crash errors).
+  - [x] Verified 60s live windowed `2304x1280` (`RES_SCALE=2`) playtest, `+3.884s` (`1.39x`) clean `MTLBinaryArchive` speedup, `27.75 fps` `010_jungle.map` pacing, and dual-GPU **Intel UHD 630** fallback (`HALO3_METAL_DEVICE_INDEX`, Gen9 occlusion pair & archive guard) (Cycle 11).
+  - [x] Valhalla (`riverworld.map`) `1,104/1,104` & *Arrival* (`005_intro.map`) `859/859` MSL 3.0 shader packs, live **`2304x1280` Valhalla gameplay**, and `rpd_eligible_for_binary_archive` depth/zero-color guard (Cycle 12).
+  - [x] Verified *Arrival* (`005_intro.map`) 3D cutscene/training (`56/57` frames), *Crow's Nest* (`020_base.map`, `1,358/1,358` MSL PASS, `7/8` warm frames), and *Guardian* (`guardian.map`, `1,053/1,053` MSL PASS, `23/24` frames) at `2304x1280` with `0` XPC/occlusion/crash errors (Cycle 13).
+  - [x] Translated & validated **all `23 / 23` playable retail Halo 3 maps** (`mainmenu`, all 10 Campaign maps `005_intro`..`130_epilogue`, all 12 MP maps `chill`..`zanzibar`) into `.pack` + `.h3msl` (`24,844 / 24,844` non-geometry MSL 3.0 modules passed `MTLDevice.makeLibrary`, **`0` failures**) (Cycle 14).
+  - [x] Unified **all-23-maps `64.58 MB` pack** (`halo3_shaders.{pack,h3msl}`, `2,872/2,872` MSL PASS, saving `472 MB`), bare `./build/halo3` auto-discovery (`entry_darwin.c`), and seamless `mainmenu` → `CAMPAIGN LOBBY` → `005_intro` (*Arrival*) transition at `2304x1280` (`112/114` frames, `0` crashes) (Cycle 15).
+  - [x] macOS `.app` bundle / launcher (`tools/package_macos_app.sh`), 4 GB VRAM stress test (`100_citadel` / `050_floodvoi`), and `mainmenu` → `CUSTOM GAMES` (`zanzibar`) transition (Cycle 16).
+  - [x] Post-spawn ~32s `SIGSEGV` diagnosis (`0x000000000e2ee999`), interactive keyboard/mouse + CoreAudio playtest, and `.dmg` distribution packaging (Cycle 17).
+  - [ ] **Phase 3 Hard Boundary (Cycle 18):** Eliminate live Metal PSO stutter / A/V desync (`MTLBinaryArchive` pre-warm + `serializeToURL` flush fixes + async frame pacing), fix un-skipped *Arrival* (`005_intro`) cutscene & untextured spawn, and verify smooth live **Campaign** (`mainmenu` → `005_intro` → `010_jungle`) gameplay with KB/mouse + CoreAudio.
+  - [x] `window_darwin.c` / `display_darwin.c` via SDL3 `CAMetalLayer` presentation (verified in `tests/run_metal_swapchain_test.sh`).
+- **Exit Gate (Hard Boundary):** Smooth, playable real-time Campaign (`mainmenu` → *Arrival* `005_intro` → *Sierra 117* `010_jungle`) with synchronized Bink/CoreAudio, textured 3D cutscenes & gameplay, and responsive KB/mouse input. No further non-Campaign features are added to Phase 3.
+
+---
+
+## Phase 4 — Rendering Parity, Performance & Campaign Completion
+**Goal:** Achieve visual parity, graphical optimizations, and full Campaign stability across all maps on the Radeon Pro 5300M.
+
+- **Deliverables:**
+  - EDRAM aliasing, depth/stencil resolves, 7e3 HDR conversion, MSAA resolves, and bloom/gamma parity verified against reference captures.
+  - Campaign checkpoint save/reload persistence (`preferences.dat` / save-state writes) and multi-map Campaign smoke sweep (`010_jungle` → `130_epilogue`).
+  - GPU/VRAM residency & ring-buffer tuning for 4 GB Radeon Pro 5300M (`1x`, `1.5x`, `2x` render scales).
+  - *(Deferred to Phase 6/7 unless 5300M VRAM stress fails)*: Intel UHD 630 fallback verification.
+- **Exit Gate:** Full Campaign playthrough (*Arrival* → *Halo*) holds stable frame pacing at `2304x1280` (or configured scale) on the 5300M with visual parity and zero save/load regressions.
+
+---
+
+## Phase 5 — Multiplayer, Guide UI, Voice & Polish
+**Goal:** Enable Custom Games, System Link / Online multiplayer, Guide UI, and full controller/voice parity on macOS.
+
+- **Deliverables:**
+  - Multi-map MP smoke sweep (`riverworld`, `guardian`, `zanzibar`, etc.) and LAN / System Link lobby verification (`lan_darwin.c`, `live_darwin.c`).
+  - `guide_darwin.c` Xbox Guide overlay, in-game settings/preset switching, and `xhv_capture_darwin.c` microphone capture.
+  - `input_darwin.c`: full key rebinding, up to 4 controllers + SDL3 haptics/rumble, and live PowerA Xbox Series X hardware verification.
+- **Exit Gate:** Cross-platform System Link / Custom Games matches work seamlessly with Guide UI and full controller/audio support.
+
+---
+
+## Phase 6 — Packaging & Future Apple Silicon (`arm64`) Path
+**Goal:** Distribute clean macOS builds and prepare the architecture for Apple Silicon.
+
+- **Deliverables:**
+  - Signed/ad-hoc `.app` bundle + `.dmg` packaging script (`port/packaging/`).
+  - **Apple Silicon (`arm64`) prep:** Replace `x86_64` SSE intrinsics in `port/sdk/vmx` with NEON (`SIMDe` or native NEON), replace `port_fiber_swap` `x86_64` asm with `arm64` callee-saved register swap (`x19–x28`, `d8–d15`, `sp`, `lr`), and verify `arm64` MS-ABI vs AAPCS64 (note: `clang` supports `aarch64-pc-windows-msvc` / `ms_abi` or switching `tu/` entirely to native `arm64` AAPCS64 once MS-ABI struct layout dependencies are audited).
