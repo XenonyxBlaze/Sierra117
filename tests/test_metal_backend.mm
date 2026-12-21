@@ -85,12 +85,19 @@ static int test_binary_archive_persistence(void)
                                                                       (int)getpid()]];
         const char *archivePath = nsPath.UTF8String;
         std::string tmpSibling = std::string(archivePath) + ".tmp." + std::to_string((unsigned long)getpid());
+        std::string shard1 = std::string(archivePath);
+        if (shard1.size() > 9u && shard1.compare(shard1.size() - 9u, 9u, ".metallib") == 0)
+            shard1 = shard1.substr(0u, shard1.size() - 9u) + ".d1.metallib";
+        else
+            shard1 += ".d1.metallib";
         unlink(archivePath);
         unlink(tmpSibling.c_str());
+        unlink(shard1.c_str());
 
         auto cleanup = [&]() {
             unlink(archivePath);
             unlink(tmpSibling.c_str());
+            unlink(shard1.c_str());
             restore_env("HALO3_METAL_ARCHIVE", saved_archive.c_str(), had_archive);
             restore_env("HALO3_PIPELINE_CACHE", saved_cache.c_str(), had_cache);
         };
@@ -372,12 +379,19 @@ static int test_binary_archive_depth_only_zero_errors(void)
                                                                       (int)getpid()]];
         const char *archivePath = nsPath.UTF8String;
         std::string tmpSibling = std::string(archivePath) + ".tmp." + std::to_string((unsigned long)getpid());
+        std::string shard1 = std::string(archivePath);
+        if (shard1.size() > 9u && shard1.compare(shard1.size() - 9u, 9u, ".metallib") == 0)
+            shard1 = shard1.substr(0u, shard1.size() - 9u) + ".d1.metallib";
+        else
+            shard1 += ".d1.metallib";
         unlink(archivePath);
         unlink(tmpSibling.c_str());
+        unlink(shard1.c_str());
 
         auto cleanup = [&]() {
             unlink(archivePath);
             unlink(tmpSibling.c_str());
+            unlink(shard1.c_str());
             restore_env("HALO3_METAL_ARCHIVE", saved_archive.c_str(), had_archive);
             restore_env("HALO3_PIPELINE_CACHE", saved_cache.c_str(), had_cache);
         };
@@ -545,6 +559,162 @@ static int test_binary_archive_depth_only_zero_errors(void)
         cleanup();
         printf("PASS: MTLBinaryArchive depth-only + zero-color-write PSO serialization logged 0 errors (%zu bytes)\n",
                cache_size);
+    }
+    return 0;
+}
+
+static int test_binary_archive_bundle_seeding(void)
+{
+    if (@available(macOS 11.0, *)) {
+        static const char k_seed_msl[] =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct VsOut { float4 pos [[position]]; };\n"
+            "vertex VsOut seed_vs(uint vid [[vertex_id]]) {\n"
+            "    VsOut o;\n"
+            "    o.pos = float4(vid == 0 ? 0.0 : 1.0, vid == 2 ? 1.0 : 0.0, 0.0, 1.0);\n"
+            "    return o;\n"
+            "}\n"
+            "fragment float4 seed_fs() { return float4(0.1, 0.8, 0.3, 1.0); }\n";
+
+        auto save_env = [](const char *k, std::string &val, bool &had) {
+            const char *v = getenv(k);
+            had = (v != 0);
+            val = had ? v : "";
+        };
+        std::string saved_arch, saved_data, saved_seed, saved_cache;
+        bool had_arch = false, had_data = false, had_seed = false, had_cache = false;
+        save_env("HALO3_METAL_ARCHIVE", saved_arch, had_arch);
+        save_env("HALO3_DATA", saved_data, had_data);
+        save_env("HALO3_METAL_ARCHIVE_SEED", saved_seed, had_seed);
+        save_env("HALO3_PIPELINE_CACHE", saved_cache, had_cache);
+
+        NSString *seedDir = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_seed_src_%d", (int)getpid()]];
+        NSString *dstDir = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"halo3_seed_dst_%d", (int)getpid()]];
+        NSString *seedPath = [seedDir stringByAppendingPathComponent:@"metal_pso.metallib"];
+        NSString *dstPath = [dstDir stringByAppendingPathComponent:@"metal_pso.metallib"];
+
+        auto cleanup = [&]() {
+            [[NSFileManager defaultManager] removeItemAtPath:seedDir error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:dstDir error:nil];
+            restore_env("HALO3_METAL_ARCHIVE", saved_arch.c_str(), had_arch);
+            restore_env("HALO3_DATA", saved_data.c_str(), had_data);
+            restore_env("HALO3_METAL_ARCHIVE_SEED", saved_seed.c_str(), had_seed);
+            restore_env("HALO3_PIPELINE_CACHE", saved_cache.c_str(), had_cache);
+        };
+        cleanup();
+
+        // 1. Create a valid seed archive via HALO3_METAL_ARCHIVE
+        setenv("HALO3_METAL_ARCHIVE", seedPath.UTF8String, 1);
+        setenv("HALO3_PIPELINE_CACHE", "1", 1);
+        unsetenv("HALO3_METAL_ARCHIVE_SEED");
+        unsetenv("HALO3_DATA");
+
+        s_archive_log_capture cap = {};
+        s_gpu_backend_create_info info = {};
+        info.application_name = "halo3_metal_seed_test";
+        info.window_system = k_gpu_window_system_none;
+        info.frames_in_flight = 2;
+        info.device_index = -1;
+        info.log = archive_capture_log;
+        info.log_context = &cap;
+
+        s_gpu_backend *gpu_seed = 0;
+        if (metal_gpu_backend_create(&info, &gpu_seed) != k_gpu_ok || gpu_seed == 0) {
+            cleanup();
+            CHECK(false, "seed test gpu_seed create failed");
+        }
+        gpu_shader sh = metal_shader_create_msl(gpu_seed, k_seed_msl, sizeof(k_seed_msl) - 1u, 0);
+        s_gpu_shader_stage stages[2] = {};
+        stages[0].stage = k_gpu_stage_vertex;
+        stages[0].module = sh;
+        stages[0].entry = "seed_vs";
+        stages[1].stage = k_gpu_stage_fragment;
+        stages[1].module = sh;
+        stages[1].entry = "seed_fs";
+        s_gpu_graphics_state state = {};
+        state.topology = k_gpu_topology_triangle_list;
+        state.cull_mode = k_gpu_cull_none;
+        state.front_face = k_gpu_front_face_clockwise;
+        state.sample_count = 1u;
+        state.color_attachment_count = 1u;
+        state.color_formats[0] = k_gpu_format_r8g8b8a8_unorm;
+        state.blend[0].write_mask = GPU_COLOR_WRITE_ALL;
+        s_gpu_pipeline *pipe = gpu_graphics_pipeline_create_stages(gpu_seed, stages, 2u, GPU_NULL_HANDLE, &state, 0u);
+        if (pipe == 0) {
+            metal_shader_destroy(gpu_seed, sh);
+            gpu_backend_destroy(gpu_seed);
+            cleanup();
+            CHECK(false, "seed test PSO compile failed");
+        }
+        gpu_pipeline_destroy(gpu_seed, pipe);
+        metal_shader_destroy(gpu_seed, sh);
+        gpu_backend_destroy(gpu_seed);
+
+        struct stat seed_st = {};
+        if (stat(seedPath.UTF8String, &seed_st) != 0 || seed_st.st_size <= 0) {
+            cleanup();
+            CHECK(false, "seed archive created on disk");
+        }
+
+        // 2. Missing destination in HALO3_DATA is seeded automatically from HALO3_METAL_ARCHIVE_SEED
+        unsetenv("HALO3_METAL_ARCHIVE");
+        setenv("HALO3_DATA", dstDir.UTF8String, 1);
+        setenv("HALO3_METAL_ARCHIVE_SEED", seedPath.UTF8String, 1);
+
+        s_gpu_backend *gpu_dst = 0;
+        if (metal_gpu_backend_create(&info, &gpu_dst) != k_gpu_ok || gpu_dst == 0) {
+            cleanup();
+            CHECK(false, "seed test gpu_dst create failed");
+        }
+        gpu_backend_destroy(gpu_dst);
+
+        struct stat dst_st = {};
+        if (stat(dstPath.UTF8String, &dst_st) != 0 || dst_st.st_size != seed_st.st_size) {
+            cleanup();
+            CHECK(false, "missing destination metal_pso.metallib was seeded with exact seed size");
+        }
+
+        // 3. Smaller destination is upgraded to the larger seed; larger destination is preserved
+        FILE *f_small = fopen(dstPath.UTF8String, "wb");
+        if (f_small != 0) {
+            fwrite("TINY", 1, 4, f_small);
+            fclose(f_small);
+        }
+        if (metal_gpu_backend_create(&info, &gpu_dst) != k_gpu_ok || gpu_dst == 0) {
+            cleanup();
+            CHECK(false, "seed test upgrade create failed");
+        }
+        gpu_backend_destroy(gpu_dst);
+        if (stat(dstPath.UTF8String, &dst_st) != 0 || dst_st.st_size != seed_st.st_size) {
+            cleanup();
+            CHECK(false, "smaller destination metal_pso.metallib was upgraded from seed");
+        }
+
+        // Larger destination must NOT be overwritten
+        FILE *f_append = fopen(dstPath.UTF8String, "ab");
+        if (f_append != 0) {
+            fwrite("EXTRA_BYTES", 1, 11, f_append);
+            fclose(f_append);
+        }
+        if (metal_gpu_backend_create(&info, &gpu_dst) != k_gpu_ok || gpu_dst == 0) {
+            cleanup();
+            CHECK(false, "seed test preserve larger create failed");
+        }
+        gpu_backend_destroy(gpu_dst);
+        if (stat(dstPath.UTF8String, &dst_st) != 0 || dst_st.st_size != seed_st.st_size + 11) {
+            cleanup();
+            CHECK(false, "larger destination metal_pso.metallib was preserved");
+        }
+        if (cap.serialize_error_count != 0u) {
+            cleanup();
+            CHECK(false, "seed test logged 0 serializeToURL errors");
+        }
+
+        cleanup();
+        printf("PASS: MTLBinaryArchive bundle seeding (missing/smaller upgraded, larger preserved, 0 errors)\n");
     }
     return 0;
 }
@@ -1069,6 +1239,9 @@ int main(void)
             return 1;
 
         if (test_binary_archive_depth_only_zero_errors() != 0)
+            return 1;
+
+        if (test_binary_archive_bundle_seeding() != 0)
             return 1;
 
         printf("PASS: Metal 3 backend smoke test completed cleanly\n");
