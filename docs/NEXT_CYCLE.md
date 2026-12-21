@@ -1,12 +1,10 @@
-# Next Cycle Plan — Cycle 23 (Phase 4B Exit Gate)
+# Next Cycle Plan — Cycle 24 (Phase 4B Exit Gate)
 
-**Target:** Fix Foliage Alpha-Discard (`foliage_templates` / `decorator_shaded`), Eliminate Remaining `sync uploads` in `005_intro`, and Close Phase 4B  
-**Predecessor:** Cycle 22 (`main`, `docs/CYCLE_22_REPORT.md`)
+**Target:** Fix `foliage_templates` / `decorator_shaded` Alpha-Discard Defect and Close Phase 4B  
+**Predecessor:** Cycle 23 (`main`, `docs/CYCLE_23_REPORT.md`)
 
 ## Workstreams
 1. **`feat/foliage-alpha-discard` (`port/sdk/d3d/metal_backend.mm`):**
-   - Diagnose and fix why `foliage_templates` and `decorator_shaded` quads render opaque olive-tan/dark borders instead of discarding `alpha < 0.5` (inspect `xe_system.alpha_test`, `BC3` alpha swizzle, and `function_constant(0)` specialization on those draws).
-2. **`feat/elim-sync-uploads-005` (`port/sdk/d3d/metal_backend.mm`):**
-   - Eliminate the remaining `~40 sync uploads / 60 frames` (`70 ms/frame`) seen in `005_intro` (`frames 1141..1440`) so `005_intro` holds `25–30 FPS` in live windowed mode.
-3. **`feat/phase4b-live-signoff` (`tests/` + `tools/`):**
-   - Re-verify `mainmenu` → `005_intro` → `010_jungle` in live windowed mode (`HALO3_HEADLESS=0`) with clean foliage & smooth FPS, repackage `Halo3.app` + `.dmg`, and close Phase 4B before resuming Phase 5.
+   - Capture/inspect `alpha_test_enable` (`function_constant(0)`), `xe_system.alpha_test`, and `BC3` (`fmt 1a207f75` / `1a200154`) alpha swizzle on `foliage_templates` and `decorator_shaded` draws in `010_jungle` (`frame_1500` ferns / hanging vines) and fix why transparent texels are not discarded.
+2. **`feat/phase4b-final-verify` (`tests/` + `tools/`):**
+   - Run live windowed (`HALO3_HEADLESS=0`) `mainmenu` → `005_intro` → `010_jungle` verification with clean foliage, `0` sync uploads, and repackaged `Halo3.app` + `.dmg`, then close Phase 4B and resume Phase 5.

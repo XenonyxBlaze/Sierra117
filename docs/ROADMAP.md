@@ -89,7 +89,8 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 
 - **Deliverables:**
   - [x] Fix `halo3.ini` `3584x2240` trap and live windowed (`HALO3_HEADLESS=0`) frame pacing (`HALO3_VSYNC=0` → `24.7–27.4 FPS` `010_jungle`, `29.8–30.0 FPS` `mainmenu`) (Cycle 22).
-  - [x] Audit `005_intro` cutscene lighting & isolate foliage/decorator alpha-discard defect (`docs/R4_CUTSCENE_ALPHA_AUDIT_C22.md`, Cycle 22); fix foliage alpha-discard & remaining `005_intro` sync uploads (Cycle 23).
+  - [x] Eliminate remaining `005_intro` sync upload stalls (`0` sync uploads, `25.4–26.3 FPS` live windowed `005_intro`, `metal_backend.mm`, Cycle 23).
+  - [ ] Fix `foliage_templates` / `decorator_shaded` alpha-discard defect (`005_intro` / `010_jungle` opaque fern/vine quads) and close Phase 4B (Cycle 24).
   - [x] Verify live windowed `005_intro` (*Arrival*) → `010_jungle` (*Sierra 117*) level-to-level handoff (`tests/run_live_campaign_handoff_c22.sh` PASS, Cycle 22).
 - **Exit Gate:** Real live windowed `Halo3.app` Campaign playthrough from Main Menu through *Arrival* into *Sierra 117* runs smoothly at playable FPS with working cutscenes, accurate lighting, and zero hangs.
 
