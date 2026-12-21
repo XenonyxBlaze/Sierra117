@@ -1,12 +1,12 @@
-# Next Cycle Plan — Cycle 21 (Phase 5 Start: Multiplayer, Guide UI & Polish)
+# Next Cycle Plan — Cycle 22 (Phase 5 Exit Gate)
 
-**Target:** Begin Phase 5 — Multi-Map Multiplayer Smoke Sweep, Guide/Pause UI & Preset Switching, and LAN/System Link Readiness  
-**Predecessor:** Cycle 20 (`main`, `docs/CYCLE_20_REPORT.md`, **Phase 4 Closed**)
+**Target:** Complete Remaining 5 MP Maps (`chill`, `cyberdyne`, `isolation`, `salvation`, `shrine`), Online/Live & Voice/Mic Audit, and Controller/Haptics Check to Close Phase 5  
+**Predecessor:** Cycle 21 (`main`, `docs/CYCLE_21_REPORT.md`)
 
 ## Workstreams (3 Feature Tracks)
-1. **`feat/mp-map-sweep` (`tests/` + `docs/`):**
-   - Run `2304x1280` live spawn & render smoke checks across representative Halo 3 MP maps (`riverworld`, `guardian`, `construct`, `deadlock`, `snowbound`, `zanzibar`) using unified `halo3_shaders.{pack,h3msl}`.
-2. **`feat/guide-pause-presets` (`tests/` + `port/sdk/runtime/`):**
-   - Verify Xbox Guide overlay toggle, in-game pause/settings resolution & control preset switching (`MCC Modern` vs `MCC Classic`), and clean ungrab/regrab on focus change.
-3. **`feat/lan-system-link` (`tests/` + `port/sdk/network/`):**
-   - Audit and smoke-test `lan_darwin.c` / BSD socket System Link lobby creation & discovery on macOS.
+1. **`feat/mp-remaining-maps` (`tests/` + `docs/`):**
+   - Smoke-verify the remaining 5 MP maps (`chill` *Narrows*, `cyberdyne` *The Pit*, `isolation` *Isolation*, `salvation` *Epitaph*, `shrine` *Sandtrap*) at `2304x1280` (`11/11` MP maps live-verified, completing all 23/23 retail maps).
+2. **`feat/live-voice-audit` (`tests/` + `port/sdk/online/` + `port/sdk/audio/`):**
+   - Audit & unit-compile `live_darwin.c` and `xhv_capture_darwin.c` (microphone capture / `NSMicrophoneUsageDescription` in `Halo3.app/Contents/Info.plist`).
+3. **`feat/controller-haptics-check` (`tests/` + `port/sdk/runtime/`):**
+   - Verify SDL3 controller/haptics (`input_darwin.c`) and `libusb-1.0` Xbox GIP unit suite (`run_libusb_xinput_test.sh`) on `main` to close Phase 5.

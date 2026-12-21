@@ -88,9 +88,9 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 **Goal:** Enable Custom Games, System Link / Online multiplayer, Guide UI, and full controller/voice parity on macOS.
 
 - **Deliverables:**
-  - Multi-map MP smoke sweep (`riverworld`, `guardian`, `zanzibar`, etc.) and LAN / System Link lobby verification (`lan_darwin.c`, `live_darwin.c`).
-  - `guide_darwin.c` Xbox Guide overlay, in-game settings/preset switching, and `xhv_capture_darwin.c` microphone capture.
-  - `input_darwin.c`: full key rebinding, up to 4 controllers + SDL3 haptics/rumble, and live PowerA Xbox Series X hardware verification.
+  - [x] 6-map MP smoke sweep (`riverworld`, `guardian`, `construct`, `deadlock`, `snowbound`, `zanzibar` at `2304x1280`) and `lan_darwin.c` System Link socket verification (Cycle 21).
+  - [x] `guide_darwin.c` Xbox Guide toggle & `MCC Modern`/`Classic` KBM preset switching (`tests/run_guide_presets_c21.sh`, Cycle 21).
+  - [ ] Remaining 5 MP maps (`chill`, `cyberdyne`, `isolation`, `salvation`, `shrine`), `live_darwin.c`/`xhv_capture_darwin.c` audit, and controller/haptics check (Cycle 22).
 - **Exit Gate:** Cross-platform System Link / Custom Games matches work seamlessly with Guide UI and full controller/audio support.
 
 ---
