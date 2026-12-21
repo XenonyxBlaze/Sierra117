@@ -268,9 +268,20 @@ static int port_ini_has_display_override(const char *path)
             val_len--;
 
         if (port_eq_nocase(key, key_len, "res_scale")) {
-            has_res_scale = val_len > 0 ? 1 : 0;
+            int s = 0;
+            for (size_t k = 0; k < val_len && val[k] >= '0' && val[k] <= '9'; k++)
+                s = s * 10 + (val[k] - '0');
+            has_res_scale = (val_len > 0 && s != 1) ? 1 : 0;
         } else if (port_eq_nocase(key, key_len, "resolution")) {
-            has_custom_res = (val_len > 0 && !port_eq_nocase(val, val_len, "native")) ? 1 : 0;
+            int w = 0;
+            for (size_t k = 0; k < val_len && val[k] >= '0' && val[k] <= '9'; k++)
+                w = w * 10 + (val[k] - '0');
+            if (w >= 2800) {
+                /* Ignore oversized Retina fullscreen default (e.g. 3584x2240) so 4 GB 5300M stays at 2304x1280. */
+                has_custom_res = 0;
+            } else {
+                has_custom_res = (val_len > 0 && !port_eq_nocase(val, val_len, "native")) ? 1 : 0;
+            }
         }
     }
     fclose(f);
@@ -417,26 +428,20 @@ __attribute__((constructor(101))) static void port_early_initialize(void)
     port_protect_poisoned_data();
     port_auto_discover_env();
 
-    int first_boot_interactive = 0;
+    port_setenv_default("HALO3_VSYNC", "0");
+
     if (getenv("HALO3_RES_SCALE") == 0 && getenv("HALO3_RESOLUTION") == 0) {
         char ini_path[PATH_MAX];
         int interactive = 0;
         port_resolve_ini_path(ini_path, sizeof(ini_path), &interactive);
         const int has_ini = ini_path[0] != 0 && port_file_exists_reg(ini_path);
-        if (has_ini) {
-            if (!port_ini_has_display_override(ini_path))
-                (void)setenv("HALO3_RES_SCALE", "2", 0);
-        } else if (!interactive) {
+        if (!has_ini || !port_ini_has_display_override(ini_path)) {
+            (void)setenv("HALO3_RESOLUTION", "native", 0);
             (void)setenv("HALO3_RES_SCALE", "2", 0);
-        } else {
-            first_boot_interactive = 1;
         }
     }
 
     port_config_init();
-
-    if (first_boot_interactive && getenv("HALO3_RESOLUTION") == 0)
-        (void)setenv("HALO3_RES_SCALE", "2", 1);
 
     if (port_window_disabled_env()) {
         (void)SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
