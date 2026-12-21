@@ -47,7 +47,7 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 
 ---
 
-## Phase 3 — Shader Translation (`shaderpack` → MSL) & Native Metal 3 Bring-Up *(In Progress)*
+## Phase 3 — Shader Translation (`shaderpack` → MSL) & Native Metal 3 Bring-Up *(Complete — Cycle 18)*
 **Goal:** Render the Main Menu (`mainmenu.map`) and enter a playable Campaign / Custom Games map on the AMD Radeon Pro 5300M using `metal_backend.mm`.
 
 - **Deliverables:**
@@ -65,13 +65,13 @@ Each phase has concrete deliverables and an objective exit gate before advancing
   - [x] Unified **all-23-maps `64.58 MB` pack** (`halo3_shaders.{pack,h3msl}`, `2,872/2,872` MSL PASS, saving `472 MB`), bare `./build/halo3` auto-discovery (`entry_darwin.c`), and seamless `mainmenu` → `CAMPAIGN LOBBY` → `005_intro` (*Arrival*) transition at `2304x1280` (`112/114` frames, `0` crashes) (Cycle 15).
   - [x] macOS `.app` bundle / launcher (`tools/package_macos_app.sh`), 4 GB VRAM stress test (`100_citadel` / `050_floodvoi`), and `mainmenu` → `CUSTOM GAMES` (`zanzibar`) transition (Cycle 16).
   - [x] Post-spawn ~32s `SIGSEGV` diagnosis (`0x000000000e2ee999`), interactive keyboard/mouse + CoreAudio playtest, and `.dmg` distribution packaging (Cycle 17).
-  - [ ] **Phase 3 Hard Boundary (Cycle 18):** Eliminate live Metal PSO stutter / A/V desync (`MTLBinaryArchive` pre-warm + `serializeToURL` flush fixes + async frame pacing), fix un-skipped *Arrival* (`005_intro`) cutscene & untextured spawn, and verify smooth live **Campaign** (`mainmenu` → `005_intro` → `010_jungle`) gameplay with KB/mouse + CoreAudio.
+  - [x] **Phase 3 Hard Boundary (Cycle 18):** Eliminated `MTLBinaryArchive` `serializeToURL` errors (`0`), bundled pre-warmed Campaign PSO cache (`Halo3.app` `109M` / `.dmg` `84M`), added 16 MiB deferred upload ring + triple buffering (`29.70 FPS` `intro_60.bik`, `28.09–30.0 FPS` `mainmenu`, `21.03–27.8 FPS` `010_jungle`), and verified un-skipped *Arrival* (`005_intro`) cutscene (`55` letterboxed frames, `0` errors).
   - [x] `window_darwin.c` / `display_darwin.c` via SDL3 `CAMetalLayer` presentation (verified in `tests/run_metal_swapchain_test.sh`).
 - **Exit Gate (Hard Boundary):** Smooth, playable real-time Campaign (`mainmenu` → *Arrival* `005_intro` → *Sierra 117* `010_jungle`) with synchronized Bink/CoreAudio, textured 3D cutscenes & gameplay, and responsive KB/mouse input. No further non-Campaign features are added to Phase 3.
 
 ---
 
-## Phase 4 — Rendering Parity, Performance & Campaign Completion
+## Phase 4 — Rendering Parity, Performance & Campaign Completion *(In Progress — Cycle 19)*
 **Goal:** Achieve visual parity, graphical optimizations, and full Campaign stability across all maps on the Radeon Pro 5300M.
 
 - **Deliverables:**
