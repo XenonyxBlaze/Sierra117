@@ -19,6 +19,8 @@ HALO3_BIN="${HALO3_BIN:-$MACOS_ROOT/build/halo3}"
 SHADER_DIR="${SHADER_DIR:-$MACOS_ROOT/build/shader-sweep-all}"
 SHADER_PACK="${SHADER_PACK:-$SHADER_DIR/halo3_shaders.pack}"
 SHADER_PACK_MSL="${SHADER_PACK_MSL:-$SHADER_DIR/halo3_shaders.h3msl}"
+PSO_ARCHIVE="${PSO_ARCHIVE:-}"
+PSO_ARCHIVE_EXPLICIT=0
 APP_OUT="${APP_OUT:-$MACOS_ROOT/build/Halo3.app}"
 
 usage() {
@@ -32,6 +34,7 @@ all-maps shader packs into build/Halo3.app, rewrites Mach-O load paths to
 Options:
   --bin <path>          Path to compiled halo3 binary (default: <root>/build/halo3)
   --shaders-dir <dir>   Directory containing halo3_shaders.{pack,h3msl}
+  --pso-cache <path>    Pre-warmed metal_pso.metallib to bundle (optional; auto-probed if unset)
   --out <path>          Output .app bundle path (default: <root>/build/Halo3.app)
   -h, --help            Show this help message
 USAGE
@@ -49,6 +52,12 @@ while [[ $# -gt 0 ]]; do
             SHADER_DIR="$2"
             SHADER_PACK="$SHADER_DIR/halo3_shaders.pack"
             SHADER_PACK_MSL="$SHADER_DIR/halo3_shaders.h3msl"
+            shift 2
+            ;;
+        --pso-cache)
+            [[ $# -ge 2 ]] || { echo "ERROR: --pso-cache requires an argument" >&2; exit 2; }
+            PSO_ARCHIVE="$2"
+            PSO_ARCHIVE_EXPLICIT=1
             shift 2
             ;;
         --out)
@@ -88,6 +97,26 @@ if [[ ! -f "$SHADER_PACK_MSL" ]]; then
     exit 2
 fi
 
+if [[ -n "$PSO_ARCHIVE" ]]; then
+    if [[ ! -s "$PSO_ARCHIVE" ]]; then
+        echo "ERROR: pre-warmed PSO cache not found or empty: $PSO_ARCHIVE" >&2
+        exit 2
+    fi
+else
+    for cand in \
+        "$SHADER_DIR/metal_pso.metallib" \
+        "$MACOS_ROOT/build/prewarm/metal_pso.metallib" \
+        "$MACOS_ROOT/build/metal_pso.metallib" \
+        "$REPO_ROOT/build/prewarm/metal_pso.metallib" \
+        "$REPO_ROOT/build/metal_pso.metallib"
+    do
+        if [[ -s "$cand" ]]; then
+            PSO_ARCHIVE="$cand"
+            break
+        fi
+    done
+fi
+
 CONTENTS_DIR="$APP_OUT/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
@@ -98,6 +127,7 @@ echo "=== Packaging Halo3.app ==="
 echo "  Binary:      $HALO3_BIN"
 echo "  Shader Pack: $SHADER_PACK"
 echo "  MSL Pack:    $SHADER_PACK_MSL"
+echo "  PSO Cache:   ${PSO_ARCHIVE:-<none; cold PSO cache>}"
 echo "  Output App:  $APP_OUT"
 
 rm -rf "$APP_OUT"
@@ -260,9 +290,20 @@ if otool -L "$BUNDLED_BIN" "$FRAMEWORKS_DIR"/*.dylib | grep -q '/opt/local/'; th
     exit 1
 fi
 
-# 5. Copy unified shader packs
+# 5. Copy unified shader packs (and optional pre-warmed metal_pso.metallib + shards)
 cp -f "$SHADER_PACK" "$SHADERS_RES_DIR/halo3_shaders.pack"
 cp -f "$SHADER_PACK_MSL" "$SHADERS_RES_DIR/halo3_shaders.h3msl"
+if [[ -n "$PSO_ARCHIVE" && -s "$PSO_ARCHIVE" ]]; then
+    cp -f "$PSO_ARCHIVE" "$SHADERS_RES_DIR/metal_pso.metallib"
+    pso_base="${PSO_ARCHIVE%.metallib}"
+    shopt -s nullglob
+    for shard in "${pso_base}".d*.metallib; do
+        [[ -s "$shard" ]] || continue
+        shard_idx="${shard#"${pso_base}"}"
+        cp -f "$shard" "$SHADERS_RES_DIR/metal_pso${shard_idx}"
+    done
+    shopt -u nullglob
+fi
 
 # 6. Create Halo3Launcher wrapper
 cat > "$MACOS_DIR/Halo3Launcher" << 'EOF'
@@ -280,6 +321,12 @@ fi
 if [ -z "${HALO3_SHADER_PACK_MSL:-}" ] && [ -f "$RESOURCES_DIR/shaders/halo3_shaders.h3msl" ]; then
     if [ "${HALO3_SHADER_PACK:-}" = "$RESOURCES_DIR/shaders/halo3_shaders.pack" ]; then
         export HALO3_SHADER_PACK_MSL="$RESOURCES_DIR/shaders/halo3_shaders.h3msl"
+    fi
+fi
+
+if [ "${HALO3_PIPELINE_CACHE:-1}" != "0" ] && [ -z "${HALO3_METAL_ARCHIVE:-}" ] && [ -z "${HALO3_METAL_ARCHIVE_SEED:-}" ]; then
+    if [ -s "$RESOURCES_DIR/shaders/metal_pso.metallib" ]; then
+        export HALO3_METAL_ARCHIVE_SEED="$RESOURCES_DIR/shaders/metal_pso.metallib"
     fi
 fi
 

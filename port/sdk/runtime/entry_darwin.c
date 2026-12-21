@@ -387,6 +387,20 @@ static void port_auto_discover_env(void)
                                        home, has_home);
         }
     }
+
+    const char *cache_env = getenv("HALO3_PIPELINE_CACHE");
+    const int cache_on = (cache_env == 0 || strcmp(cache_env, "0") != 0);
+    if (cache_on && port_env_missing_or_empty("HALO3_METAL_ARCHIVE") &&
+        port_env_missing_or_empty("HALO3_METAL_ARCHIVE_SEED")) {
+        char exe_dir[PATH_MAX];
+        char seed_path[PATH_MAX];
+        if (port_executable_dir(exe_dir, sizeof(exe_dir))) {
+            const int n = snprintf(seed_path, sizeof(seed_path),
+                                   "%s/../Resources/shaders/metal_pso.metallib", exe_dir);
+            if (n > 0 && (size_t)n < sizeof(seed_path) && port_file_exists_reg(seed_path))
+                port_setenv_default("HALO3_METAL_ARCHIVE_SEED", seed_path);
+        }
+    }
 }
 
 // Before the game's static constructors: the crash handler first, so poisoned data faults are reported by name;
