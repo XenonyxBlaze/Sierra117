@@ -51,6 +51,8 @@ struct s_gpu_buffer {
     uint32_t memory_usage;
     MTLResourceOptions resource_options;
     void *owner;
+    uint32_t uploads;
+    uint32_t upload_serial;
 };
 
 struct s_gpu_image {
@@ -64,6 +66,8 @@ struct s_gpu_image {
     s_gpu_image_desc desc;
     MTLPixelFormat pixel_format;
     bool packed16_rgba8;
+    bool used;
+    uint32_t upload_serial;
 };
 
 struct s_metal_shader_func {
@@ -673,11 +677,19 @@ struct s_metal_occlusion_record {
     uint32_t slot_count;
 };
 
+constexpr NSUInteger k_metal_staging_ring_size = 16u * 1024u * 1024u;
+
 struct s_metal_frame {
     dispatch_semaphore_t semaphore;
     bool semaphore_acquired;
     id<MTLCommandBuffer> command_buffer;
     id<MTLCommandBuffer> submitted_cb;
+    id<MTLCommandBuffer> upload_cb;
+    id<MTLBlitCommandEncoder> upload_blit_enc;
+    id<MTLCommandBuffer> submitted_upload_cb;
+    id<MTLBuffer> staging_ring;
+    NSUInteger staging_cursor;
+    std::vector<id<MTLBuffer>> retired_upload_buffers;
     uint32_t serial;
     std::vector<s_gpu_buffer *> retired_buffers;
     std::vector<s_gpu_image *> retired_images;
@@ -784,6 +796,7 @@ struct s_metal_state {
     pthread_mutex_t live_buffers_mutex;
     bool has_live_buffers_mutex;
     std::vector<s_gpu_buffer *> live_buffers;
+    std::vector<__unsafe_unretained id<MTLResource>> live_buffers_scratch;
     bool has_bda;
 
     // cached objects & lifetimes
@@ -944,6 +957,19 @@ id<MTLDevice> select_metal_device(const s_metal_state *m, const s_gpu_backend_cr
     return MTLCreateSystemDefaultDevice();
 }
 
+uint32_t resolve_frame_count(const s_gpu_backend_create_info *info)
+{
+    uint32_t frames = (info != 0 && info->frames_in_flight > 0u) ? info->frames_in_flight : 3u;
+    const char *env_frames = getenv("HALO3_FRAMES_IN_FLIGHT");
+    if (env_frames != 0 && env_frames[0] >= '1' && env_frames[0] <= '4' && env_frames[1] == '\0')
+        frames = (uint32_t)(env_frames[0] - '0');
+    if (frames > GPU_FRAMES_MAX)
+        frames = GPU_FRAMES_MAX;
+    if (frames == 0u)
+        frames = 3u;
+    return frames;
+}
+
 void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_create_info *info)
 {
     memset(caps, 0, sizeof(*caps));
@@ -964,11 +990,7 @@ void populate_caps(s_gpu_caps *caps, id<MTLDevice> dev, const s_gpu_backend_crea
     }
     caps->shader_module_format = SHADER_PACK_MODULE_FORMAT_MSL;
     caps->pipeline_cache_file = "pipeline_cache_metal.bin";
-    uint32_t frames = info != 0 ? info->frames_in_flight : 0u;
-    if (frames == 0u)
-        frames = 2u;
-    if (frames > GPU_FRAMES_MAX)
-        frames = GPU_FRAMES_MAX;
+    uint32_t frames = resolve_frame_count(info);
     caps->frames_in_flight = frames;
 
     // macOS Metal constant buffer bind offsets require 256-byte alignment.
@@ -1523,15 +1545,15 @@ void mark_live_buffers_resident_render(s_metal_state *m, id<MTLRenderCommandEnco
     s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
     if (m->live_buffers.empty())
         return;
-    std::vector<__unsafe_unretained id<MTLResource>> resources;
-    resources.reserve(m->live_buffers.size());
+    m->live_buffers_scratch.clear();
+    m->live_buffers_scratch.reserve(m->live_buffers.size());
     for (s_gpu_buffer *b : m->live_buffers) {
         if (b != 0 && b->buffer != nil)
-            resources.push_back(b->buffer);
+            m->live_buffers_scratch.push_back(b->buffer);
     }
-    if (!resources.empty()) {
-        [enc useResources:resources.data()
-                    count:(NSUInteger)resources.size()
+    if (!m->live_buffers_scratch.empty()) {
+        [enc useResources:m->live_buffers_scratch.data()
+                    count:(NSUInteger)m->live_buffers_scratch.size()
                     usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
                    stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
     }
@@ -1544,15 +1566,15 @@ void mark_live_buffers_resident_compute(s_metal_state *m, id<MTLComputeCommandEn
     s_metal_mutex_guard lock(&m->live_buffers_mutex, m->has_live_buffers_mutex);
     if (m->live_buffers.empty())
         return;
-    std::vector<__unsafe_unretained id<MTLResource>> resources;
-    resources.reserve(m->live_buffers.size());
+    m->live_buffers_scratch.clear();
+    m->live_buffers_scratch.reserve(m->live_buffers.size());
     for (s_gpu_buffer *b : m->live_buffers) {
         if (b != 0 && b->buffer != nil)
-            resources.push_back(b->buffer);
+            m->live_buffers_scratch.push_back(b->buffer);
     }
-    if (!resources.empty()) {
-        [enc useResources:resources.data()
-                    count:(NSUInteger)resources.size()
+    if (!m->live_buffers_scratch.empty()) {
+        [enc useResources:m->live_buffers_scratch.data()
+                    count:(NSUInteger)m->live_buffers_scratch.size()
                     usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
     }
 }
@@ -1770,6 +1792,70 @@ void destroy_frame_retired(s_metal_state *m, s_metal_frame &f)
     f.frame_bind_groups.clear();
     f.retired_tess_buffers.clear();
     f.tess_factor_cursor = 0u;
+    f.retired_upload_buffers.clear();
+    f.staging_cursor = 0u;
+}
+
+id<MTLBlitCommandEncoder> ensure_upload_blit(s_metal_state *m)
+{
+    if (m == 0 || m->recording == 0 || m->queue == nil)
+        return nil;
+    s_metal_frame &f = m->frames[m->frame_index];
+    if (f.upload_blit_enc != nil)
+        return f.upload_blit_enc;
+    if (f.upload_cb == nil) {
+        f.upload_cb = [m->queue commandBuffer];
+        if (f.upload_cb == nil)
+            return nil;
+    }
+    f.upload_blit_enc = [f.upload_cb blitCommandEncoder];
+    if (f.upload_blit_enc == nil)
+        f.upload_cb = nil;
+    return f.upload_blit_enc;
+}
+
+id<MTLBuffer> staging_ring_alloc(s_metal_state *m, s_metal_frame &f, NSUInteger size, NSUInteger align,
+                                 NSUInteger *out_offset)
+{
+    if (out_offset != 0)
+        *out_offset = 0u;
+    if (m == 0 || m->device == nil)
+        return nil;
+    const NSUInteger a = align > 0u ? align : 16u;
+    const NSUInteger aligned = (f.staging_cursor + a - 1u) & ~(a - 1u);
+    if (size <= k_metal_staging_ring_size) {
+        if (f.staging_ring == nil) {
+            f.staging_ring =
+                [m->device newBufferWithLength:k_metal_staging_ring_size options:MTLResourceStorageModeShared];
+        }
+        if (f.staging_ring != nil && aligned + size <= k_metal_staging_ring_size) {
+            f.staging_cursor = aligned + size;
+            if (out_offset != 0)
+                *out_offset = aligned;
+            return f.staging_ring;
+        }
+    }
+    id<MTLBuffer> overflow = [m->device newBufferWithLength:size options:MTLResourceStorageModeShared];
+    if (overflow == nil)
+        return nil;
+    f.retired_upload_buffers.push_back(overflow);
+    return overflow;
+}
+
+void flush_pending_uploads_sync(s_metal_state *m)
+{
+    if (m == 0 || m->recording == 0 || m->frame_count == 0u)
+        return;
+    s_metal_frame &f = m->frames[m->frame_index];
+    if (f.upload_blit_enc != nil) {
+        [f.upload_blit_enc endEncoding];
+        f.upload_blit_enc = nil;
+    }
+    if (f.upload_cb != nil) {
+        [f.upload_cb commit];
+        [f.upload_cb waitUntilCompleted];
+        f.upload_cb = nil;
+    }
 }
 
 void op_destroy(s_gpu_backend *gpu)
@@ -1782,6 +1868,7 @@ void op_destroy(s_gpu_backend *gpu)
         @autoreleasepool {
             if (m->recording != 0) {
                 end_active_encoder(m);
+                flush_pending_uploads_sync(m);
                 m->rendering = 0;
                 m->rendering_width = 0;
                 m->rendering_height = 0;
@@ -1805,6 +1892,10 @@ void op_destroy(s_gpu_backend *gpu)
             }
             for (uint32_t i = 0; i < m->frame_count; i++) {
                 s_metal_frame &f = m->frames[i];
+                if (f.submitted_upload_cb != nil) {
+                    [f.submitted_upload_cb waitUntilCompleted];
+                    f.submitted_upload_cb = nil;
+                }
                 if (f.submitted_cb != nil) {
                     [f.submitted_cb waitUntilCompleted];
                     f.submitted_cb = nil;
@@ -1815,6 +1906,7 @@ void op_destroy(s_gpu_backend *gpu)
                     f.semaphore_acquired = false;
                 }
                 destroy_frame_retired(m, f);
+                f.staging_ring = nil;
                 f.tess_factor_buf = nil;
                 f.tess_factor_capacity = 0u;
                 f.tess_factor_cursor = 0u;
@@ -1849,6 +1941,7 @@ void op_destroy(s_gpu_backend *gpu)
                         b->owner = 0;
                 }
                 m->live_buffers.clear();
+                m->live_buffers_scratch.clear();
             }
             m->current_drawable = nil;
             if (m->swapchain_image != 0) {
@@ -1908,6 +2001,7 @@ gpu_result op_wait_idle(s_gpu_backend *gpu)
     if (m == 0 || m->queue == nil)
         return k_gpu_error;
     @autoreleasepool {
+        flush_pending_uploads_sync(m);
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (cb == nil)
             return k_gpu_error;
@@ -2223,6 +2317,7 @@ gpu_result op_buffer_download(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t
     }
 
     @autoreleasepool {
+        flush_pending_uploads_sync(m);
         id<MTLBuffer> staging = [m->device newBufferWithLength:size options:MTLResourceStorageModeShared];
         if (staging == nil)
             return k_gpu_out_of_memory;
@@ -2257,6 +2352,30 @@ gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t o
     if (buffer->mapped != 0) {
         memcpy((uint8_t *)buffer->mapped + offset, data, size);
         return k_gpu_ok;
+    }
+
+    const bool first_upload = (buffer->uploads++ == 0u);
+    const bool pending = (buffer->upload_serial == m->frame_serial && m->recording != 0u);
+    if (m->recording != 0u && (first_upload || pending)) {
+        @autoreleasepool {
+            id<MTLBlitCommandEncoder> blit = ensure_upload_blit(m);
+            if (blit != nil) {
+                s_metal_frame &f = m->frames[m->frame_index];
+                NSUInteger staging_off = 0u;
+                id<MTLBuffer> staging = staging_ring_alloc(m, f, size, 16u, &staging_off);
+                if (staging == nil)
+                    return k_gpu_out_of_memory;
+                memcpy((uint8_t *)staging.contents + staging_off, data, size);
+                [blit copyFromBuffer:staging
+                        sourceOffset:staging_off
+                            toBuffer:buffer->buffer
+                   destinationOffset:offset
+                                size:size];
+                buffer->upload_serial = m->frame_serial;
+                m->stats.deferred_uploads++;
+                return k_gpu_ok;
+            }
+        }
     }
 
     @autoreleasepool {
@@ -3688,8 +3807,77 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
         return k_gpu_unsupported;
     }
 
+    const bool pending = (image->upload_serial == m->frame_serial && m->recording != 0u);
+    const bool defer = (m->recording != 0u) && (!image->used || pending);
+
     @autoreleasepool {
         if (image->packed16_rgba8) {
+            if (defer) {
+                for (uint32_t i = 0u; i < region_count; i++) {
+                    const s_gpu_image_region &r = regions[i];
+                    const uint32_t w = r.width > 0u ? r.width : 1u;
+                    const uint32_t h = r.height > 0u ? r.height : 1u;
+                    const uint32_t d = r.depth > 0u ? r.depth : 1u;
+                    const NSUInteger row_bytes = r.row_pitch > 0u ? (NSUInteger)r.row_pitch : (NSUInteger)w * 2u;
+                    const NSUInteger slice_bytes =
+                        r.slice_pitch > 0u ? (NSUInteger)r.slice_pitch : (NSUInteger)h * row_bytes;
+                    const uint32_t src_slice_rows = row_bytes > 0u ? (uint32_t)(slice_bytes / row_bytes) : h;
+                    const uint32_t layers = r.layer_count > 0u ? r.layer_count : 1u;
+                    for (uint32_t l = 0u; l < layers; l++) {
+                        const NSUInteger src_off = (NSUInteger)r.offset + (NSUInteger)l * slice_bytes * d;
+                        if (src_off + (NSUInteger)src_slice_rows * row_bytes * (d > 0u ? d - 1u : 0u) +
+                                (NSUInteger)(h - 1u) * row_bytes + (NSUInteger)w * 2u >
+                            (NSUInteger)size) {
+                            return k_gpu_error;
+                        }
+                    }
+                }
+                id<MTLBlitCommandEncoder> blit = ensure_upload_blit(m);
+                if (blit != nil) {
+                    s_metal_frame &f = m->frames[m->frame_index];
+                    for (uint32_t i = 0u; i < region_count; i++) {
+                        const s_gpu_image_region &r = regions[i];
+                        const uint32_t w = r.width > 0u ? r.width : 1u;
+                        const uint32_t h = r.height > 0u ? r.height : 1u;
+                        const uint32_t d = r.depth > 0u ? r.depth : 1u;
+                        const NSUInteger row_bytes = r.row_pitch > 0u ? (NSUInteger)r.row_pitch : (NSUInteger)w * 2u;
+                        const NSUInteger slice_bytes =
+                            r.slice_pitch > 0u ? (NSUInteger)r.slice_pitch : (NSUInteger)h * row_bytes;
+                        const uint32_t src_row_texels = (uint32_t)(row_bytes / 2u);
+                        const uint32_t src_slice_rows = row_bytes > 0u ? (uint32_t)(slice_bytes / row_bytes) : h;
+                        const uint32_t layers = r.layer_count > 0u ? r.layer_count : 1u;
+                        const NSUInteger dst_row_bytes = (NSUInteger)w * 4u;
+                        const NSUInteger dst_slice_bytes = dst_row_bytes * h;
+                        const NSUInteger dst_layer_bytes = dst_slice_bytes * d;
+                        const NSUInteger total_dst = dst_layer_bytes * layers;
+                        NSUInteger staging_off = 0u;
+                        id<MTLBuffer> staging = staging_ring_alloc(m, f, total_dst, 256u, &staging_off);
+                        if (staging == nil)
+                            return k_gpu_out_of_memory;
+                        uint8_t *dst_ptr = (uint8_t *)staging.contents + staging_off;
+                        for (uint32_t l = 0u; l < layers; l++) {
+                            const NSUInteger src_off = (NSUInteger)r.offset + (NSUInteger)l * slice_bytes * d;
+                            unpack_packed16_to_rgba8(image->desc.format,
+                                                     (const uint16_t *)((const uint8_t *)data + src_off),
+                                                     src_row_texels, src_slice_rows,
+                                                     dst_ptr + (NSUInteger)l * dst_layer_bytes, w, h, d);
+                            [blit copyFromBuffer:staging
+                                    sourceOffset:staging_off + (NSUInteger)l * dst_layer_bytes
+                               sourceBytesPerRow:dst_row_bytes
+                             sourceBytesPerImage:dst_slice_bytes
+                                      sourceSize:MTLSizeMake(w, h, d)
+                                       toTexture:image->texture
+                                destinationSlice:r.base_layer + l
+                                destinationLevel:r.mip_level
+                               destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        }
+                    }
+                    image->used = true;
+                    image->upload_serial = m->frame_serial;
+                    m->stats.deferred_uploads++;
+                    return k_gpu_ok;
+                }
+            }
             id<MTLCommandBuffer> cb = [m->queue commandBuffer];
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (cb == nil || blit == nil)
@@ -3745,16 +3933,35 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
             [cb commit];
             [cb waitUntilCompleted];
             m->stats.immediate_submits++;
+            image->used = true;
             return cb.error != nil ? k_gpu_error : k_gpu_ok;
         }
 
-        id<MTLBuffer> staging = [m->device newBufferWithBytes:data length:size options:MTLResourceStorageModeShared];
-        if (staging == nil)
-            return k_gpu_out_of_memory;
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (cb == nil || blit == nil)
-            return k_gpu_error;
+        id<MTLBuffer> staging = nil;
+        NSUInteger staging_off = 0u;
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLBlitCommandEncoder> blit = nil;
+        bool using_deferred = false;
+        if (defer) {
+            blit = ensure_upload_blit(m);
+            if (blit != nil) {
+                s_metal_frame &f = m->frames[m->frame_index];
+                staging = staging_ring_alloc(m, f, size, 256u, &staging_off);
+                if (staging == nil)
+                    return k_gpu_out_of_memory;
+                memcpy((uint8_t *)staging.contents + staging_off, data, size);
+                using_deferred = true;
+            }
+        }
+        if (!using_deferred) {
+            staging = [m->device newBufferWithBytes:data length:size options:MTLResourceStorageModeShared];
+            if (staging == nil)
+                return k_gpu_out_of_memory;
+            cb = [m->queue commandBuffer];
+            blit = [cb blitCommandEncoder];
+            if (cb == nil || blit == nil)
+                return k_gpu_error;
+        }
 
         for (uint32_t i = 0u; i < region_count; i++) {
             const s_gpu_image_region &r = regions[i];
@@ -3768,7 +3975,7 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
                                                               : (NSUInteger)blocks_y * row_bytes;
             const uint32_t layers = r.layer_count > 0u ? r.layer_count : 1u;
             for (uint32_t l = 0u; l < layers; l++) {
-                const NSUInteger src_off = (NSUInteger)r.offset + (NSUInteger)l * slice_bytes * d;
+                const NSUInteger src_off = staging_off + (NSUInteger)r.offset + (NSUInteger)l * slice_bytes * d;
                 [blit copyFromBuffer:staging
                         sourceOffset:src_off
                    sourceBytesPerRow:row_bytes
@@ -3780,10 +3987,17 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
                    destinationOrigin:MTLOriginMake(0, 0, 0)];
             }
         }
+        if (using_deferred) {
+            image->used = true;
+            image->upload_serial = m->frame_serial;
+            m->stats.deferred_uploads++;
+            return k_gpu_ok;
+        }
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         m->stats.immediate_submits++;
+        image->used = true;
         return cb.error != nil ? k_gpu_error : k_gpu_ok;
     }
 }
@@ -4480,6 +4694,9 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
 
         destroy_frame_retired(m, f);
         f.submitted_cb = nil;
+        f.submitted_upload_cb = nil;
+        f.upload_cb = nil;
+        f.upload_blit_enc = nil;
 
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (cb == nil) {
@@ -4566,10 +4783,28 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
         const uint32_t cb_serial = f.serial;
         dispatch_semaphore_t sem = f.semaphore;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            (void)completed;
+            if (@available(macOS 10.15, *)) {
+                const CFTimeInterval gpu_start = completed.GPUStartTime;
+                const CFTimeInterval gpu_end = completed.GPUEndTime;
+                if (gpu_end > gpu_start && gpu_start > 0.0)
+                    m->stats.gpu_frame_ms = (float)((gpu_end - gpu_start) * 1000.0);
+            }
             mark_serial_completed(m, cb_serial);
             dispatch_semaphore_signal(sem);
         }];
+
+        if (f.upload_blit_enc != nil) {
+            [f.upload_blit_enc endEncoding];
+            f.upload_blit_enc = nil;
+        }
+        id<MTLCommandBuffer> upload_cb = f.upload_cb;
+        f.upload_cb = nil;
+        if (upload_cb != nil) {
+            f.submitted_upload_cb = upload_cb;
+            [upload_cb commit];
+        } else {
+            f.submitted_upload_cb = nil;
+        }
 
         f.submitted_cb = cb;
         [cb commit];
@@ -4606,6 +4841,10 @@ gpu_result op_frame_wait(s_gpu_backend *gpu, uint32_t slot)
 
     @autoreleasepool {
         s_metal_frame &f = m->frames[slot];
+        if (f.submitted_upload_cb != nil) {
+            [f.submitted_upload_cb waitUntilCompleted];
+            f.submitted_upload_cb = nil;
+        }
         if (f.submitted_cb != nil) {
             [f.submitted_cb waitUntilCompleted];
             mark_serial_completed(m, f.serial);
@@ -4818,6 +5057,7 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
             s_gpu_image *img = (colors != 0) ? colors[i] : 0;
             if (img == 0 || img->texture == nil)
                 continue;
+            img->used = true;
             MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
             ca.texture = img->texture;
             ca.level = 0;
@@ -4837,6 +5077,7 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         }
 
         if (depth != 0 && depth->texture != nil) {
+            depth->used = true;
             MTLRenderPassDepthAttachmentDescriptor *da = rpd.depthAttachment;
             da.texture = depth->texture;
             da.level = 0;
@@ -4971,6 +5212,8 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source, int32_t source_x
     s_metal_state *m = mtl(gpu);
     if (m == 0 || source == 0 || destination == 0 || source->texture == nil || destination->texture == nil)
         return;
+    source->used = true;
+    destination->used = true;
     if (width == 0u || height == 0u)
         return;
 
@@ -5055,6 +5298,8 @@ void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *des
     s_metal_state *m = mtl(gpu);
     if (m == 0 || source == 0 || destination == 0 || rects == 0 || count == 0u)
         return;
+    source->used = true;
+    destination->used = true;
     @autoreleasepool {
         id<MTLBlitCommandEncoder> blit = ensure_blit_encoder(m, "cmd_copy_rects");
         if (blit == nil)
@@ -5622,6 +5867,7 @@ void op_cmd_copy_buffer_to_image(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint3
     if (m == 0 || buffer == 0 || buffer->buffer == nil || image == 0 || image->texture == nil || width == 0u ||
         height == 0u)
         return;
+    image->used = true;
 
     if (image->packed16_rgba8) {
         if (buffer->mapped == 0) {
@@ -5706,6 +5952,7 @@ void op_cmd_copy_image_to_buffer(s_gpu_backend *gpu, s_gpu_image *image, uint32_
     if (m == 0 || image == 0 || image->texture == nil || buffer == 0 || buffer->buffer == nil || width == 0u ||
         height == 0u)
         return;
+    image->used = true;
     if (x < 0 || y < 0) {
         log_text(m, "metal: cmd_copy_image_to_buffer negative origin (%d, %d)", x, y);
         return;
@@ -6074,6 +6321,8 @@ void configure_metal_layer(s_metal_state *m, uint32_t width, uint32_t height, ui
     m->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     m->layer.framebufferOnly = NO;
     m->layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+    if (@available(macOS 10.13.2, *))
+        m->layer.maximumDrawableCount = 3;
     if (@available(macOS 10.13, *))
         m->layer.displaySyncEnabled = (vsync != 0u) ? YES : NO;
 }
@@ -6570,9 +6819,7 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
         }
         m->queue = queue;
         init_binary_archive(m, dev, info);
-        m->frame_count = info != 0 && info->frames_in_flight > 0u ? info->frames_in_flight : 2u;
-        if (m->frame_count > GPU_FRAMES_MAX)
-            m->frame_count = GPU_FRAMES_MAX;
+        m->frame_count = resolve_frame_count(info);
         for (uint32_t i = 0; i < m->frame_count; i++) {
             m->frames[i].semaphore = dispatch_semaphore_create(1);
             if (m->frames[i].semaphore == nil) {
