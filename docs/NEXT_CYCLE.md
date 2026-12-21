@@ -1,12 +1,12 @@
-# Next Cycle Plan — Cycle 20 (Phase 4 Exit Gate)
+# Next Cycle Plan — Cycle 21 (Phase 5 Start: Multiplayer, Guide UI & Polish)
 
-**Target:** Complete Remaining Campaign Map Coverage & Render-Scale Tuning to Close Phase 4  
-**Predecessor:** Cycle 19 (`main`, `docs/CYCLE_19_REPORT.md`)
+**Target:** Begin Phase 5 — Multi-Map Multiplayer Smoke Sweep, Guide/Pause UI & Preset Switching, and LAN/System Link Readiness  
+**Predecessor:** Cycle 20 (`main`, `docs/CYCLE_20_REPORT.md`, **Phase 4 Closed**)
 
-## Workstreams (3 Parallel Feature Worktrees)
-1. **`feat/campaign-remaining-maps` (`tests/` + `docs/`):**
-   - Smoke-verify the remaining Campaign maps (`030_earth` *Tsavo Highway*, `050_floodvoi` *Floodgate*, `130_epilogue` *Epilogue*) at `2304x1280` so all 10/10 Campaign maps have live post-C18 render verification.
-2. **`feat/render-scale-tuning` (`tests/` + `docs/`):**
-   - Benchmark `HALO3_RES_SCALE=1` (`1152x640`), `1.5` (`1728x960` if supported), and `2` (`2304x1280`) FPS + AMD Radeon Pro 5300M VRAM telemetry on `010_jungle` and `100_citadel`.
-3. **`feat/prewarm-full-campaign` (`tools/` + `docs/`):**
-   - Optionally expand `tools/prewarm_pso_cache.sh` / verify `Halo3.app` + `Halo3-macOS-x86_64.dmg` with Cycle 19/20 Campaign coverage to close Phase 4.
+## Workstreams (3 Feature Tracks)
+1. **`feat/mp-map-sweep` (`tests/` + `docs/`):**
+   - Run `2304x1280` live spawn & render smoke checks across representative Halo 3 MP maps (`riverworld`, `guardian`, `construct`, `deadlock`, `snowbound`, `zanzibar`) using unified `halo3_shaders.{pack,h3msl}`.
+2. **`feat/guide-pause-presets` (`tests/` + `port/sdk/runtime/`):**
+   - Verify Xbox Guide overlay toggle, in-game pause/settings resolution & control preset switching (`MCC Modern` vs `MCC Classic`), and clean ungrab/regrab on focus change.
+3. **`feat/lan-system-link` (`tests/` + `port/sdk/network/`):**
+   - Audit and smoke-test `lan_darwin.c` / BSD socket System Link lobby creation & discovery on macOS.

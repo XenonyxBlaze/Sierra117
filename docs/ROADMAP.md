@@ -71,20 +71,20 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 
 ---
 
-## Phase 4 — Rendering Parity, Performance & Campaign Completion *(In Progress — Cycle 19)*
+## Phase 4 — Rendering Parity, Performance & Campaign Completion *(Complete — Cycle 20)*
 **Goal:** Achieve visual parity, graphical optimizations, and full Campaign stability across all maps on the Radeon Pro 5300M.
 
 - **Deliverables:**
   - [x] EDRAM aliasing, depth/stencil resolves, 7e3 HDR conversion, PWL, cubemap, and bloom parity audited (`docs/R4_RENDERING_PARITY_C19.md`, Cycle 19).
   - [x] Campaign checkpoint save/reload persistence (`preferences.dat`, `profile_settings.bin`, `savegame0/1.bin`) and 5-map mid/late Campaign smoke sweep (`020_base`, `040_voi`, `070_waste`, `100_citadel`, `120_halo`) verified at `2304x1280` (Cycle 19).
-  - [ ] Remaining Campaign maps (`030_earth`, `050_floodvoi`, `130_epilogue`) + render-scale (`1x`/`1.5x`/`2x`) tuning (Cycle 20).
-  - GPU/VRAM residency & ring-buffer tuning for 4 GB Radeon Pro 5300M (`1x`, `1.5x`, `2x` render scales).
+  - [x] Remaining Campaign maps (`030_outskirts`, `050_floodvoi`, `110_hc`, `130_epilogue` — 11/11 total) + `1x`/`2x`/`3x` render-scale FPS/VRAM tuning (`docs/R4_RES_SCALE_C20.md`, Cycle 20).
+  - [x] GPU/VRAM residency & ring-buffer tuning for 4 GB Radeon Pro 5300M (`1x` `35.1%`, `2x` `43.4%`, `3x` `49.9%` VRAM).
   - *(Deferred to Phase 6/7 unless 5300M VRAM stress fails)*: Intel UHD 630 fallback verification.
 - **Exit Gate:** Full Campaign playthrough (*Arrival* → *Halo*) holds stable frame pacing at `2304x1280` (or configured scale) on the 5300M with visual parity and zero save/load regressions.
 
 ---
 
-## Phase 5 — Multiplayer, Guide UI, Voice & Polish
+## Phase 5 — Multiplayer, Guide UI, Voice & Polish *(In Progress — Cycle 21)*
 **Goal:** Enable Custom Games, System Link / Online multiplayer, Guide UI, and full controller/voice parity on macOS.
 
 - **Deliverables:**
