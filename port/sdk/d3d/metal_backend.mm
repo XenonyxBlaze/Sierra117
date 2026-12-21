@@ -2356,9 +2356,11 @@ gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t o
 
     const bool first_upload = (buffer->uploads++ == 0u);
     const bool pending = (buffer->upload_serial == m->frame_serial && m->recording != 0u);
-    if (m->recording != 0u && (first_upload || pending)) {
+    const bool use_upload_cb = (first_upload || pending);
+    if (m->recording != 0u && (m->rendering == 0u || use_upload_cb)) {
         @autoreleasepool {
-            id<MTLBlitCommandEncoder> blit = ensure_upload_blit(m);
+            id<MTLBlitCommandEncoder> blit = use_upload_cb ? ensure_upload_blit(m)
+                                                           : ensure_blit_encoder(m, "buffer_upload");
             if (blit != nil) {
                 s_metal_frame &f = m->frames[m->frame_index];
                 NSUInteger staging_off = 0u;
@@ -2371,7 +2373,8 @@ gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t o
                             toBuffer:buffer->buffer
                    destinationOffset:offset
                                 size:size];
-                buffer->upload_serial = m->frame_serial;
+                if (use_upload_cb)
+                    buffer->upload_serial = m->frame_serial;
                 m->stats.deferred_uploads++;
                 return k_gpu_ok;
             }
@@ -2388,6 +2391,16 @@ gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t o
             return k_gpu_error;
         [blit copyFromBuffer:staging sourceOffset:0 toBuffer:buffer->buffer destinationOffset:offset size:size];
         [blit endEncoding];
+        if (m->recording == 0u) {
+            id<MTLBuffer> keep_staging = staging;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                (void)completed;
+                (void)keep_staging;
+            }];
+            [cb commit];
+            m->stats.deferred_uploads++;
+            return k_gpu_ok;
+        }
         [cb commit];
         [cb waitUntilCompleted];
         m->stats.immediate_submits++;
@@ -3808,7 +3821,8 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
     }
 
     const bool pending = (image->upload_serial == m->frame_serial && m->recording != 0u);
-    const bool defer = (m->recording != 0u) && (!image->used || pending);
+    const bool use_upload_cb = (m->recording != 0u) && (!image->used || pending);
+    const bool defer = (m->recording != 0u) && (m->rendering == 0u || use_upload_cb);
 
     @autoreleasepool {
         if (image->packed16_rgba8) {
@@ -3832,7 +3846,8 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
                         }
                     }
                 }
-                id<MTLBlitCommandEncoder> blit = ensure_upload_blit(m);
+                id<MTLBlitCommandEncoder> blit = use_upload_cb ? ensure_upload_blit(m)
+                                                               : ensure_blit_encoder(m, "image_upload_p16");
                 if (blit != nil) {
                     s_metal_frame &f = m->frames[m->frame_index];
                     for (uint32_t i = 0u; i < region_count; i++) {
@@ -3873,7 +3888,9 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
                         }
                     }
                     image->used = true;
-                    image->upload_serial = m->frame_serial;
+                    if (use_upload_cb)
+                        image->upload_serial = m->frame_serial;
+                    image->used = true;
                     m->stats.deferred_uploads++;
                     return k_gpu_ok;
                 }
@@ -3943,7 +3960,7 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
         id<MTLBlitCommandEncoder> blit = nil;
         bool using_deferred = false;
         if (defer) {
-            blit = ensure_upload_blit(m);
+            blit = use_upload_cb ? ensure_upload_blit(m) : ensure_blit_encoder(m, "image_upload");
             if (blit != nil) {
                 s_metal_frame &f = m->frames[m->frame_index];
                 staging = staging_ring_alloc(m, f, size, 256u, &staging_off);
@@ -3989,11 +4006,23 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
         }
         if (using_deferred) {
             image->used = true;
-            image->upload_serial = m->frame_serial;
+            if (use_upload_cb)
+                image->upload_serial = m->frame_serial;
             m->stats.deferred_uploads++;
             return k_gpu_ok;
         }
         [blit endEncoding];
+        if (m->recording == 0u) {
+            id<MTLBuffer> keep_staging = staging;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                (void)completed;
+                (void)keep_staging;
+            }];
+            [cb commit];
+            m->stats.deferred_uploads++;
+            image->used = true;
+            return k_gpu_ok;
+        }
         [cb commit];
         [cb waitUntilCompleted];
         m->stats.immediate_submits++;
