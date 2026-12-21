@@ -1225,7 +1225,7 @@ int main(void)
         printf("Stats: allocations=%u immediate_submits=%u\n",
                stats.memory_allocations, stats.immediate_submits);
         CHECK(stats.memory_allocations == 6u, "6 allocations recorded");
-        CHECK(stats.immediate_submits == 2u, "2 immediate submits recorded");
+        CHECK(stats.immediate_submits == 1u, "1 immediate submit recorded (readback only)");
 
         if (test_occlusion_queries(gpu) != 0)
             return 1;
