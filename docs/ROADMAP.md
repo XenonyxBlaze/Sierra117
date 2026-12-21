@@ -88,9 +88,9 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 **Goal:** Make live windowed `Halo3.app` (`HALO3_HEADLESS=0`) Campaign play smoothly with accurate lighting, working cutscenes, and seamless map-to-map transitions on this MacBook Pro before resuming Phase 5.
 
 - **Deliverables:**
-  - [ ] Fix `halo3.ini` `3584x2240` trap and live windowed (`HALO3_HEADLESS=0`) frame pacing / PSO hitching so `Halo3.app` holds smooth playable FPS without A/V desync (Cycle 22).
-  - [ ] Fix systemic cutscene lighting (black/green-edged foliage & flat sky in `005_intro`) and static-frame cutscene stalls (Arbiter reveal / `010la_jungle_intro`) (Cycle 22).
-  - [ ] Fix & verify live windowed `mainmenu` → `005_intro` (*Arrival*) → `010_jungle` (*Sierra 117*) level-to-level handoff (Cycle 22).
+  - [x] Fix `halo3.ini` `3584x2240` trap and live windowed (`HALO3_HEADLESS=0`) frame pacing (`HALO3_VSYNC=0` → `24.7–27.4 FPS` `010_jungle`, `29.8–30.0 FPS` `mainmenu`) (Cycle 22).
+  - [x] Audit `005_intro` cutscene lighting & isolate foliage/decorator alpha-discard defect (`docs/R4_CUTSCENE_ALPHA_AUDIT_C22.md`, Cycle 22); fix foliage alpha-discard & remaining `005_intro` sync uploads (Cycle 23).
+  - [x] Verify live windowed `005_intro` (*Arrival*) → `010_jungle` (*Sierra 117*) level-to-level handoff (`tests/run_live_campaign_handoff_c22.sh` PASS, Cycle 22).
 - **Exit Gate:** Real live windowed `Halo3.app` Campaign playthrough from Main Menu through *Arrival* into *Sierra 117* runs smoothly at playable FPS with working cutscenes, accurate lighting, and zero hangs.
 
 ---

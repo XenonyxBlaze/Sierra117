@@ -1,12 +1,12 @@
-# Next Cycle Plan — Cycle 22 (Phase 4B: Live Campaign Playability Gate)
+# Next Cycle Plan — Cycle 23 (Phase 4B Exit Gate)
 
-**Target:** Make live windowed **Campaign** (`Halo3.app`, `HALO3_HEADLESS=0`) run smoothly with working cutscenes, accurate lighting, and seamless `005_intro` → `010_jungle` level handoff.  
-**Predecessor:** Cycle 21 (`main`, `docs/CYCLE_21_REPORT.md`; Phase 5 MP paused until Campaign is flawless)
+**Target:** Fix Foliage Alpha-Discard (`foliage_templates` / `decorator_shaded`), Eliminate Remaining `sync uploads` in `005_intro`, and Close Phase 4B  
+**Predecessor:** Cycle 22 (`main`, `docs/CYCLE_22_REPORT.md`)
 
-## Workstreams (3 Feature Tracks)
-1. **`feat/live-window-fps-fix` (`port/sdk/runtime/` + `port/sdk/d3d/`):**
-   - Fix `halo3.ini` `3584x2240` trap and audit live windowed (`HALO3_HEADLESS=0`) `CAMetalLayer` / `nextDrawable` / `fps_cap` / PSO stutter so `Halo3.app` holds smooth playable FPS without A/V desync.
-2. **`feat/cutscene-lighting-fix` (`port/sdk/d3d/metal_backend.mm`):**
-   - Diagnose and fix the black/green-edged foliage & flat olive sky lighting bug in `005_intro` (`010la_jungle_intro_01` / `02`) and static-image cutscene stall (Arbiter reveal).
-3. **`feat/campaign-level-handoff` (`port/` + `tests/`):**
-   - Diagnose why skipping/finishing `005_intro` fades to black without loading `010_jungle`, and verify live windowed `mainmenu` → `005_intro` → `010_jungle` transition end-to-end.
+## Workstreams
+1. **`feat/foliage-alpha-discard` (`port/sdk/d3d/metal_backend.mm`):**
+   - Diagnose and fix why `foliage_templates` and `decorator_shaded` quads render opaque olive-tan/dark borders instead of discarding `alpha < 0.5` (inspect `xe_system.alpha_test`, `BC3` alpha swizzle, and `function_constant(0)` specialization on those draws).
+2. **`feat/elim-sync-uploads-005` (`port/sdk/d3d/metal_backend.mm`):**
+   - Eliminate the remaining `~40 sync uploads / 60 frames` (`70 ms/frame`) seen in `005_intro` (`frames 1141..1440`) so `005_intro` holds `25–30 FPS` in live windowed mode.
+3. **`feat/phase4b-live-signoff` (`tests/` + `tools/`):**
+   - Re-verify `mainmenu` → `005_intro` → `010_jungle` in live windowed mode (`HALO3_HEADLESS=0`) with clean foliage & smooth FPS, repackage `Halo3.app` + `.dmg`, and close Phase 4B before resuming Phase 5.
