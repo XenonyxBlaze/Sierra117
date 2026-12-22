@@ -165,6 +165,19 @@ struct s_metal_pipeline_handle {
     std::vector<s_metal_binding_entry> cs_bindings;
 };
 
+struct s_metal_binding_lut {
+    static constexpr uint32_t k_max_binding = 256u;
+    int16_t map[4][3][k_max_binding];
+    void build(const std::vector<s_metal_binding_entry> &entries)
+    {
+        memset(map, -1, sizeof(map));
+        for (const s_metal_binding_entry &e : entries) {
+            if (e.set < 4u && e.kind < 3u && e.binding < k_max_binding)
+                map[e.set][e.kind][e.binding] = (int16_t)e.metal_index;
+        }
+    }
+};
+
 struct s_gpu_pipeline {
     bool is_compute;
     bool is_tessellated;
@@ -183,6 +196,9 @@ struct s_gpu_pipeline {
     std::vector<s_metal_binding_entry> vs_bindings;
     std::vector<s_metal_binding_entry> fs_bindings;
     std::vector<s_metal_binding_entry> cs_bindings;
+    s_metal_binding_lut vs_lut;
+    s_metal_binding_lut fs_lut;
+    s_metal_binding_lut cs_lut;
 };
 
 struct s_gpu_render_target {
@@ -848,6 +864,8 @@ struct s_metal_state {
     bool drawable_presented;
     bool present_pending;
     bool compute_needs_barrier;
+    id<MTLFence> storage_fence;
+    bool storage_fence_pending;
 };
 
 struct s_metal_gpu {
@@ -1737,14 +1755,24 @@ void end_active_encoder(s_metal_state *m)
         m->render_enc = nil;
         break;
     case k_encoder_compute:
-        if (m->compute_enc != nil)
+        if (m->compute_enc != nil) {
+            if (m->storage_fence != nil) {
+                [m->compute_enc updateFence:m->storage_fence];
+                m->storage_fence_pending = true;
+            }
             [m->compute_enc endEncoding];
+        }
         m->compute_enc = nil;
         m->compute_needs_barrier = false;
         break;
     case k_encoder_blit:
-        if (m->blit_enc != nil)
+        if (m->blit_enc != nil) {
+            if (m->storage_fence != nil) {
+                [m->blit_enc updateFence:m->storage_fence];
+                m->storage_fence_pending = true;
+            }
             [m->blit_enc endEncoding];
+        }
         m->blit_enc = nil;
         break;
     default:
@@ -1783,6 +1811,10 @@ id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char
     }
     m->encoder_kind = k_encoder_compute;
     m->compute_bindings_dirty = true;
+    if (m->storage_fence != nil && m->storage_fence_pending) {
+        [m->compute_enc waitForFence:m->storage_fence];
+        m->storage_fence_pending = false;
+    }
     mark_live_buffers_resident_compute(m, m->compute_enc);
     return m->compute_enc;
 }
@@ -1803,6 +1835,10 @@ id<MTLBlitCommandEncoder> ensure_blit_encoder(s_metal_state *m, const char *call
         return nil;
     }
     m->encoder_kind = k_encoder_blit;
+    if (m->storage_fence != nil && m->storage_fence_pending) {
+        [m->blit_enc waitForFence:m->storage_fence];
+        m->storage_fence_pending = false;
+    }
     return m->blit_enc;
 }
 
@@ -1956,6 +1992,7 @@ void op_destroy(s_gpu_backend *gpu)
                 f.tess_factor_cursor = 0u;
                 f.visibility_buf = nil;
                 f.occlusion_slots = 0u;
+        m->storage_fence_pending = false;
                 f.occlusion_records = 0u;
                 f.results_serial = 0u;
                 f.result_count = 0u;
@@ -2284,6 +2321,8 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
         MTLResourceOptions options = MTLResourceStorageModePrivate;
         if (memory_usage == k_gpu_memory_upload || memory_usage == k_gpu_memory_readback)
             options = MTLResourceStorageModeShared;
+        if ((usage & k_gpu_buffer_storage) != 0u && m->storage_fence != nil)
+            options |= MTLResourceHazardTrackingModeUntracked;
 
         id<MTLBuffer> mtl_buf = [m->device newBufferWithLength:alloc_size options:options];
         if (mtl_buf == nil) {
@@ -3686,9 +3725,18 @@ uint32_t layout_stages_for_binding(const s_metal_bind_layout *layout, uint32_t b
     return k_gpu_stage_all;
 }
 
-bool find_binding_remap(const std::vector<s_metal_binding_entry> &table, uint32_t set, uint32_t binding,
-                        uint8_t kind, uint32_t *out_metal_index)
+inline bool find_binding_remap(const s_metal_binding_lut &lut, const std::vector<s_metal_binding_entry> &table,
+                               uint32_t set, uint32_t binding, uint8_t kind, uint32_t *out_metal_index)
 {
+    if (set < 4u && kind < 3u && binding < s_metal_binding_lut::k_max_binding) {
+        const int16_t idx = lut.map[set][kind][binding];
+        if (idx >= 0) {
+            if (out_metal_index != 0)
+                *out_metal_index = (uint32_t)idx;
+            return true;
+        }
+        return false;
+    }
     for (const s_metal_binding_entry &e : table) {
         if (e.set == set && e.binding == binding && e.kind == kind) {
             if (out_metal_index != 0)
@@ -3718,7 +3766,7 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeli
         const uint32_t stages = layout_stages_for_binding(bg->layout, b.binding, b.type);
         if (use_vs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->vs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
+            if (find_binding_remap(pipeline->vs_lut, pipeline->vs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
                 [enc setVertexBuffer:b.buffer offset:off atIndex:slot];
         } else if (b.binding < 31u && (stages & k_gpu_stage_vertex) != 0u) {
             [enc setVertexBuffer:b.buffer offset:off atIndex:b.binding];
@@ -3726,7 +3774,7 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeli
 
         if (use_fs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->fs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
+            if (find_binding_remap(pipeline->fs_lut, pipeline->fs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
                 [enc setFragmentBuffer:b.buffer offset:off atIndex:slot];
         } else if (b.binding < 31u && (stages & k_gpu_stage_fragment) != 0u) {
             [enc setFragmentBuffer:b.buffer offset:off atIndex:b.binding];
@@ -3736,7 +3784,7 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeli
         const uint32_t stages = layout_stages_for_binding(bg->layout, im.binding, im.type);
         if (use_vs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->vs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
+            if (find_binding_remap(pipeline->vs_lut, pipeline->vs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
                 slot < 128u)
                 [enc setVertexTexture:im.texture atIndex:slot];
         } else if (im.binding < 128u && (stages & k_gpu_stage_vertex) != 0u) {
@@ -3745,7 +3793,7 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeli
 
         if (use_fs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->fs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
+            if (find_binding_remap(pipeline->fs_lut, pipeline->fs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
                 slot < 128u)
                 [enc setFragmentTexture:im.texture atIndex:slot];
         } else if (im.binding < 128u && (stages & k_gpu_stage_fragment) != 0u) {
@@ -3760,7 +3808,7 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeli
 
         if (use_vs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->vs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
+            if (find_binding_remap(pipeline->vs_lut, pipeline->vs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
                 slot < 16u)
                 [enc setVertexSamplerState:sp.sampler atIndex:slot];
         } else if (fallback_slot < 16u && (stages & k_gpu_stage_vertex) != 0u) {
@@ -3769,7 +3817,7 @@ void apply_bind_group_render(id<MTLRenderCommandEncoder> enc, const s_gpu_pipeli
 
         if (use_fs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->fs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
+            if (find_binding_remap(pipeline->fs_lut, pipeline->fs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
                 slot < 16u)
                 [enc setFragmentSamplerState:sp.sampler atIndex:slot];
         } else if (fallback_slot < 16u && (stages & k_gpu_stage_fragment) != 0u) {
@@ -3794,7 +3842,7 @@ void apply_bind_group_compute(id<MTLComputeCommandEncoder> enc, const s_gpu_pipe
         }
         if (use_cs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->cs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
+            if (find_binding_remap(pipeline->cs_lut, pipeline->cs_bindings, set, b.binding, k_metal_binding_buffer, &slot) && slot < 31u)
                 [enc setBuffer:b.buffer offset:off atIndex:slot];
         } else if (b.binding < 31u) {
             [enc setBuffer:b.buffer offset:off atIndex:b.binding];
@@ -3803,7 +3851,7 @@ void apply_bind_group_compute(id<MTLComputeCommandEncoder> enc, const s_gpu_pipe
     for (const s_metal_bound_image &im : bg->images) {
         if (use_cs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->cs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
+            if (find_binding_remap(pipeline->cs_lut, pipeline->cs_bindings, set, im.binding, k_metal_binding_texture, &slot) &&
                 slot < 128u)
                 [enc setTexture:im.texture atIndex:slot];
         } else if (im.binding < 128u) {
@@ -3813,7 +3861,7 @@ void apply_bind_group_compute(id<MTLComputeCommandEncoder> enc, const s_gpu_pipe
     for (const s_metal_bound_sampler &sp : bg->samplers) {
         if (use_cs_remap) {
             uint32_t slot = 0u;
-            if (find_binding_remap(pipeline->cs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
+            if (find_binding_remap(pipeline->cs_lut, pipeline->cs_bindings, set, sp.binding, k_metal_binding_sampler, &slot) &&
                 slot < 16u)
                 [enc setSamplerState:sp.sampler atIndex:slot];
         } else {
@@ -4443,10 +4491,12 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
         if (vs_sh != 0 && !vs_sh->bindings.empty()) {
             pipe->has_vs_bindings = true;
             pipe->vs_bindings = vs_sh->bindings;
+            pipe->vs_lut.build(pipe->vs_bindings);
         }
         if (fs_sh != 0 && !fs_sh->bindings.empty()) {
             pipe->has_fs_bindings = true;
             pipe->fs_bindings = fs_sh->bindings;
+            pipe->fs_lut.build(pipe->fs_bindings);
         }
         __atomic_fetch_add(&m->pipelines_created, 1u, __ATOMIC_RELAXED);
         return pipe;
@@ -4537,6 +4587,8 @@ s_gpu_pipeline *op_pipeline_adopt(s_gpu_backend *gpu, gpu_pipeline_handle handle
     pipe->vertex_streams = h->vertex_streams;
     pipe->has_cs_bindings = h->has_cs_bindings;
     pipe->cs_bindings = std::move(h->cs_bindings);
+    if (pipe->has_cs_bindings)
+        pipe->cs_lut.build(pipe->cs_bindings);
     delete h;
     __atomic_fetch_add(&m->pipelines_created, 1u, __ATOMIC_RELAXED);
     return pipe;
@@ -4835,6 +4887,7 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
             f.results_serial = f.serial;
         }
         f.occlusion_slots = 0u;
+        m->storage_fence_pending = false;
         f.occlusion_records = 0u;
         m->occlusion_active = 0u;
         m->occlusion_running = 0u;
@@ -5393,6 +5446,10 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
             m->rendering_colors[i] = (i < color_count && colors != 0) ? colors[i] : 0;
         m->rendering_depth = depth;
 
+        if (m->storage_fence != nil && m->storage_fence_pending) {
+            [enc waitForFence:m->storage_fence beforeStages:MTLRenderStageVertex];
+            m->storage_fence_pending = false;
+        }
         mark_live_buffers_resident_render(m, enc);
 
         m->viewport = MTLViewport{ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
@@ -6090,6 +6147,10 @@ bool reopen_render_pass(s_metal_state *m)
 
     m->render_enc = enc;
     m->encoder_kind = k_encoder_render;
+    if (m->storage_fence != nil && m->storage_fence_pending) {
+        [enc waitForFence:m->storage_fence beforeStages:MTLRenderStageVertex];
+        m->storage_fence_pending = false;
+    }
     mark_live_buffers_resident_render(m, enc);
     m->render_bindings_dirty = true;
     flush_render_bindings(m);
@@ -7264,6 +7325,7 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
                 m->has_compiler_mutex = (pthread_mutex_init(&m->compiler_mutex, 0) == 0);
             m->has_ds_cache_mutex = (pthread_mutex_init(&m->ds_cache_mutex, 0) == 0);
             m->has_live_buffers_mutex = (pthread_mutex_init(&m->live_buffers_mutex, 0) == 0);
+    m->storage_fence = [m->device newFence];
         }
 
         id<MTLDevice> dev = select_metal_device(m, info);
