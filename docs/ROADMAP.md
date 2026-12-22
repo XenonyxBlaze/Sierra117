@@ -96,7 +96,18 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 
 ---
 
-## Phase 5 — Multiplayer, Guide UI, Voice & Polish *(Resuming — Cycle 25)*
+## Phase 4C — Native 60 FPS Minimum & Heavy-Combat Stress Optimization *(Active — Cycle 26)*
+**Goal:** Eliminate gameplay/cutscene hitches and achieve a **60 FPS minimum** even in the heaviest AI/particle/shadow sections of the Campaign (starting with the *Sierra 117* `"Phantom inbound"` cliff firefight and heavy-combat stress tests) by diagnosing why the 3.2 TFLOPS Radeon Pro 5300M is spending ~21–33 ms/frame on Xbox 360-era workloads.
+
+- **Deliverables:**
+  - [ ] Build reproducible heavy-combat stress test (`tests/run_heavy_combat_stress_c26.sh`) covering `010_jungle` (`"Phantom inbound"` firefight) and heavy AI/particle Campaign zones (`040_voi`, `050_floodvoi`, `100_citadel`).
+  - [ ] Root-cause and fix the `"Phantom inbound"` FPS collapse / unplayable slowdown and remaining cutscene micro-stutters.
+  - [ ] Eliminate GPU/shader/memory bottlenecks in `metal_backend.mm` & Xenos-to-MSL translation (`pass=0` `memexport` compute, `pass=3`/`pass=7` draw/shader/VRAM ring bottlenecks, sync uploads, and hitch spikes) until **>= 60 FPS minimum** holds under heavy combat.
+- **Exit Gate:** Heavy-combat stress tests hold **>= 60 FPS** with zero unplayable drops or hitches before moving to Multiplayer.
+
+---
+
+## Phase 5 — Multiplayer, Guide UI, Voice & Polish *(Deferred behind Phase 4C 60 FPS Gate)*
 **Goal:** Enable Custom Games, System Link / Online multiplayer, Guide UI, and full controller/voice parity on macOS.
 
 - **Deliverables:**
