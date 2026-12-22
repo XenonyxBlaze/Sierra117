@@ -2,11 +2,13 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "metal_backend.h"
 #include "metal_water_tess.h"
 
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -879,6 +881,12 @@ struct s_metal_state {
     std::vector<s_metal_clear_pipeline_entry> clear_pipelines;
     id<MTLComputePipelineState> water_tess_pso;
     bool water_tess_pso_attempted;
+    id<MTLFXSpatialScaler> metalfx_scaler;
+    id<MTLTexture> metalfx_out_tex;
+    uint32_t metalfx_in_w, metalfx_in_h, metalfx_out_w, metalfx_out_h;
+    MTLPixelFormat metalfx_in_fmt, metalfx_out_fmt;
+    bool metalfx_checked;
+    bool metalfx_supported;
 
     // CAMetalLayer swapchain state
     CAMetalLayer *layer;
@@ -5942,7 +5950,18 @@ bool ensure_blit_pipeline(s_metal_state *m, MTLPixelFormat dst_format)
             "}\n"
             "fragment float4 blit_fs(VsOut in [[stage_in]], texture2d<float> tex [[texture(0)]],\n"
             "                        sampler smp [[sampler(0)]]) {\n"
-            "    return tex.sample(smp, in.uv);\n"
+            "    float2 inv_sz = 1.0 / float2(max(tex.get_width(), 1u), max(tex.get_height(), 1u));\n"
+            "    float3 c = tex.sample(smp, in.uv).rgb;\n"
+            "    float3 n = tex.sample(smp, in.uv + float2(0.0, -inv_sz.y)).rgb;\n"
+            "    float3 s = tex.sample(smp, in.uv + float2(0.0,  inv_sz.y)).rgb;\n"
+            "    float3 w = tex.sample(smp, in.uv + float2(-inv_sz.x, 0.0)).rgb;\n"
+            "    float3 e = tex.sample(smp, in.uv + float2( inv_sz.x, 0.0)).rgb;\n"
+            "    float3 mn = min(c, min(min(n, s), min(w, e)));\n"
+            "    float3 mx = max(c, max(max(n, s), max(w, e)));\n"
+            "    float3 amp = clamp(min(mn, 1.0 - mx) / max(mx, float3(1e-4)), 0.0, 1.0);\n"
+            "    float3 w_cas = sqrt(amp) * -0.14;\n"
+            "    float3 out_c = clamp((c + (n + s + w + e) * w_cas) / (1.0 + 4.0 * w_cas), 0.0, 1.0);\n"
+            "    return float4(out_c, 1.0);\n"
             "}\n";
         s_metal_shader *sh = compile_msl_shader(m, k_blit_msl, sizeof(k_blit_msl) - 1u, "blit_vs");
         if (sh == 0)
@@ -7359,6 +7378,58 @@ gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
     }
 }
 
+bool ensure_metalfx_scaler(s_metal_state *m, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                           MTLPixelFormat in_fmt, MTLPixelFormat out_fmt)
+{
+    if (m == 0 || m->device == nil)
+        return false;
+    const char *env = getenv("HALO3_METALFX");
+    if (env == 0 || strcmp(env, "0") == 0)
+        return false;
+    if (@available(macOS 13.0, *)) {
+        if (!m->metalfx_checked) {
+            m->metalfx_checked = true;
+            dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY);
+            Class desc_cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+            m->metalfx_supported = (desc_cls != nil && [desc_cls supportsDevice:m->device]);
+            if (m->metalfx_supported)
+                log_text(m, "metal: MetalFX spatial scaler enabled");
+        }
+        if (!m->metalfx_supported)
+            return false;
+        if (m->metalfx_scaler == nil || m->metalfx_in_w != in_w || m->metalfx_in_h != in_h ||
+            m->metalfx_out_w != out_w || m->metalfx_out_h != out_h ||
+            m->metalfx_in_fmt != in_fmt || m->metalfx_out_fmt != out_fmt) {
+            Class desc_cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+            if (desc_cls == nil)
+                return false;
+            MTLFXSpatialScalerDescriptor *desc = [[desc_cls alloc] init];
+            desc.inputWidth = in_w;
+            desc.inputHeight = in_h;
+            desc.outputWidth = out_w;
+            desc.outputHeight = out_h;
+            desc.colorTextureFormat = in_fmt;
+            desc.outputTextureFormat = out_fmt;
+            desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:m->device];
+            if (scaler == nil) {
+                m->metalfx_supported = false;
+                return false;
+            }
+            m->metalfx_scaler = scaler;
+            m->metalfx_out_tex = nil;
+            m->metalfx_in_w = in_w;
+            m->metalfx_in_h = in_h;
+            m->metalfx_out_w = out_w;
+            m->metalfx_out_h = out_h;
+            m->metalfx_in_fmt = in_fmt;
+            m->metalfx_out_fmt = out_fmt;
+        }
+        return true;
+    }
+    return false;
+}
+
 void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
 {
     s_metal_state *m = mtl(gpu);
@@ -7420,6 +7491,38 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
         }
 
         end_active_encoder(m);
+        id<MTLTexture> blit_src_tex = (src->sampled_view != nil ? src->sampled_view : src->texture);
+        if (dst_w > tw && dst_h > th &&
+            ensure_metalfx_scaler(m, tw, th, dst_w, dst_h, blit_src_tex.pixelFormat, dst->pixel_format)) {
+            if (@available(macOS 13.0, *)) {
+                m->metalfx_scaler.colorTexture = blit_src_tex;
+                m->metalfx_scaler.inputContentWidth = tw;
+                m->metalfx_scaler.inputContentHeight = th;
+                const bool direct_dst = (dst_x == 0u && dst_y == 0u && dst_w == sw && dst_h == sh &&
+                                         (dst->texture.usage & MTLTextureUsageShaderWrite) != 0);
+                if (direct_dst) {
+                    m->metalfx_scaler.outputTexture = dst->texture;
+                    [m->metalfx_scaler encodeToCommandBuffer:m->active_cb];
+                    return;
+                }
+                if (m->metalfx_out_tex == nil || m->metalfx_out_tex.width != dst_w ||
+                    m->metalfx_out_tex.height != dst_h || m->metalfx_out_tex.pixelFormat != dst->pixel_format) {
+                    MTLTextureDescriptor *td =
+                        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dst->pixel_format
+                                                                           width:dst_w
+                                                                          height:dst_h
+                                                                       mipmapped:NO];
+                    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    td.storageMode = MTLStorageModePrivate;
+                    m->metalfx_out_tex = [m->device newTextureWithDescriptor:td];
+                }
+                if (m->metalfx_out_tex != nil) {
+                    m->metalfx_scaler.outputTexture = m->metalfx_out_tex;
+                    [m->metalfx_scaler encodeToCommandBuffer:m->active_cb];
+                    blit_src_tex = m->metalfx_out_tex;
+                }
+            }
+        }
         if (!ensure_blit_pipeline(m, dst->pixel_format))
             return;
 
@@ -7442,7 +7545,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
         [enc setViewport:MTLViewport{ (double)dst_x, (double)dst_y, (double)dst_w, (double)dst_h, 0.0, 1.0 }];
         const float uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
         [enc setVertexBytes:uv length:sizeof(uv) atIndex:0];
-        [enc setFragmentTexture:(src->sampled_view != nil ? src->sampled_view : src->texture) atIndex:0];
+        [enc setFragmentTexture:blit_src_tex atIndex:0];
         [enc setFragmentSamplerState:m->blit_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
