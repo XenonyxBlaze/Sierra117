@@ -2669,6 +2669,45 @@ void replace_all_substr(std::string &s, const std::string &from, const std::stri
 // llvm::ILTargetLowering::getPtrRsrcId when lowering loads/stores through
 // integer-to-pointer BDA casts (`reinterpret_cast<[const ]device XeWords*>(as_type<ulong>(uint2(...)))`)
 // sourced from constant buffer uint4 arrays (XeVertexFetch.stream[16] / XeSystem.memexport[4]).
+// Work around an AMD Metal compiler bug where deeply nested spirv-cross alpha_test
+// conditions (`if (!(((((<A> < <R>) && ((sys.alpha_test.x & 1u) != 0u)) || ... ) || (sys.alpha_test.x == 7u)))`)
+// fail to execute `discard_fragment()` on some shaders (e.g. decorator_default / decorator_no_wind).
+void rewrite_msl_alpha_test(std::string &src)
+{
+    static const char k_marker[] = ".alpha_test.x & 1u) != 0u))";
+    if (src.find(k_marker) == std::string::npos)
+        return;
+
+    size_t pos = 0u;
+    while ((pos = src.find("if (!(((((", pos)) != std::string::npos) {
+        const size_t cond_start = pos;
+        const size_t lt_pos = src.find(" < ", cond_start + 10u);
+        const size_t amp_pos = src.find(") && ((", cond_start + 10u);
+        const size_t m_pos = src.find(k_marker, cond_start + 10u);
+        if (lt_pos == std::string::npos || amp_pos == std::string::npos || m_pos == std::string::npos ||
+            lt_pos >= amp_pos || amp_pos >= m_pos) {
+            pos += 10u;
+            continue;
+        }
+        const std::string lhs = src.substr(cond_start + 10u, lt_pos - (cond_start + 10u));
+        const std::string rhs = src.substr(lt_pos + 3u, amp_pos - (lt_pos + 3u));
+        const std::string sys = src.substr(amp_pos + 7u, m_pos - (amp_pos + 7u));
+        const std::string tail = ") || (" + sys + ".alpha_test.x == 7u)))";
+        const size_t tail_pos = src.find(tail, m_pos + sizeof(k_marker) - 1u);
+        if (tail_pos == std::string::npos || tail_pos - cond_start > 512u) {
+            pos += 10u;
+            continue;
+        }
+        const size_t cond_end = tail_pos + tail.size();
+        const std::string replacement =
+            "uint _at_cmp = (" + lhs + " < " + rhs + ") ? 1u : ((" + lhs + " == " + rhs +
+            ") ? 2u : ((" + lhs + " > " + rhs + ") ? 4u : 0u));\n        if (" + sys +
+            ".alpha_test.x != 7u && (" + sys + ".alpha_test.x & _at_cmp) == 0u)";
+        src.replace(cond_start, cond_end - cond_start, replacement);
+        pos = cond_start + replacement.size();
+    }
+}
+
 // Replacing those uint4 slots with identically-sized 16-byte Metal pointer descriptors preserves
 // the exact constant-buffer byte layout while giving AMDIL proper pointer resource descriptors.
 std::string rewrite_msl_bda_structs(const std::string &src)
@@ -3249,6 +3288,7 @@ s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t 
 
     @autoreleasepool {
         std::string patched = rewrite_msl_bda_structs(std::string((const char *)source, size));
+        rewrite_msl_alpha_test(patched);
         NSString *src = [[NSString alloc] initWithBytes:patched.data()
                                                  length:patched.size()
                                                encoding:NSUTF8StringEncoding];
