@@ -866,6 +866,12 @@ struct s_metal_state {
     bool compute_needs_barrier;
     id<MTLFence> storage_fence;
     bool storage_fence_pending;
+    bool render_bda_marked;
+    bool compute_bda_marked;
+    uint32_t profile_gpu_frame;
+    uint32_t profile_pass_idx;
+    uint32_t profile_pass_draws;
+    uint32_t profile_pass_barriers;
 };
 
 struct s_metal_gpu {
@@ -1646,11 +1652,14 @@ void mark_single_buffer_resident_if_active(s_metal_state *m, id<MTLBuffer> mtl_b
     const MTLResourceUsage mtl_usage =
         (usage & k_gpu_buffer_storage) != 0u ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
     if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
-        [m->render_enc useResource:mtl_buf
-                             usage:mtl_usage
-                            stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+        if (m->render_bda_marked) {
+            [m->render_enc useResource:mtl_buf
+                                 usage:mtl_usage
+                                stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+        }
     } else if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil) {
-        [m->compute_enc useResource:mtl_buf usage:mtl_usage];
+        if (m->compute_bda_marked)
+            [m->compute_enc useResource:mtl_buf usage:mtl_usage];
     }
 }
 
@@ -1747,7 +1756,8 @@ void end_active_encoder(s_metal_state *m)
 {
     if (m == 0)
         return;
-    switch (m->encoder_kind) {
+    const uint32_t prev_kind = m->encoder_kind;
+    switch (prev_kind) {
     case k_encoder_render:
         occlusion_suspend(m);
         if (m->render_enc != nil)
@@ -1779,6 +1789,25 @@ void end_active_encoder(s_metal_state *m)
         break;
     }
     m->encoder_kind = k_encoder_none;
+
+    if (prev_kind != k_encoder_none && m->profile_gpu_frame != 0u && m->frame_serial == m->profile_gpu_frame &&
+        m->active_cb != nil) {
+        id<MTLCommandBuffer> cb = m->active_cb;
+        [cb commit];
+        [cb waitUntilCompleted];
+        double ms = 0.0;
+        if (@available(macOS 10.15, *)) {
+            if (cb.GPUEndTime > cb.GPUStartTime && cb.GPUStartTime > 0.0)
+                ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        }
+        const char *kname = prev_kind == k_encoder_render ? "render" : (prev_kind == k_encoder_compute ? "compute" : "blit");
+        log_text(m, "metal: [gpu-prof] f=%u pass=%u kind=%s %ux%u colors=%u draws=%u barriers=%u gpu=%.3fms",
+                 m->frame_serial, m->profile_pass_idx++, kname, m->rendering_width, m->rendering_height,
+                 m->rendering_color_count, m->profile_pass_draws, m->profile_pass_barriers, ms);
+        m->profile_pass_draws = 0u;
+        m->profile_pass_barriers = 0u;
+        m->active_cb = [m->queue commandBuffer];
+    }
 }
 
 void end_render_pass_if_active(s_metal_state *m)
@@ -1811,11 +1840,11 @@ id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char
     }
     m->encoder_kind = k_encoder_compute;
     m->compute_bindings_dirty = true;
+    m->compute_bda_marked = false;
     if (m->storage_fence != nil && m->storage_fence_pending) {
         [m->compute_enc waitForFence:m->storage_fence];
         m->storage_fence_pending = false;
     }
-    mark_live_buffers_resident_compute(m, m->compute_enc);
     return m->compute_enc;
 }
 
@@ -1993,6 +2022,9 @@ void op_destroy(s_gpu_backend *gpu)
                 f.visibility_buf = nil;
                 f.occlusion_slots = 0u;
         m->storage_fence_pending = false;
+        m->profile_pass_idx = 0u;
+        m->profile_pass_draws = 0u;
+        m->profile_pass_barriers = 0u;
                 f.occlusion_records = 0u;
                 f.results_serial = 0u;
                 f.result_count = 0u;
@@ -2342,8 +2374,10 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
         buf->resource_options = options;
         buf->owner = m;
         buf->mapped = (memory_usage != k_gpu_memory_gpu) ? mtl_buf.contents : 0;
-        track_live_buffer(m, buf);
-        mark_single_buffer_resident_if_active(m, mtl_buf, usage);
+        if ((usage & (k_gpu_buffer_vertex | k_gpu_buffer_storage)) != 0u) {
+            track_live_buffer(m, buf);
+            mark_single_buffer_resident_if_active(m, mtl_buf, usage);
+        }
         m->stats.memory_allocations++;
         return buf;
     }
@@ -4888,6 +4922,9 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
         }
         f.occlusion_slots = 0u;
         m->storage_fence_pending = false;
+        m->profile_pass_idx = 0u;
+        m->profile_pass_draws = 0u;
+        m->profile_pass_barriers = 0u;
         f.occlusion_records = 0u;
         m->occlusion_active = 0u;
         m->occlusion_running = 0u;
@@ -5450,7 +5487,7 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
             [enc waitForFence:m->storage_fence beforeStages:MTLRenderStageVertex];
             m->storage_fence_pending = false;
         }
-        mark_live_buffers_resident_render(m, enc);
+        m->render_bda_marked = false;
 
         m->viewport = MTLViewport{ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
         m->has_viewport = true;
@@ -6070,6 +6107,10 @@ void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_co
     if (vertex_count == 0u || instance_count == 0u)
         return;
 
+    if (!m->render_bda_marked) {
+        mark_live_buffers_resident_render(m, m->render_enc);
+        m->render_bda_marked = true;
+    }
     flush_render_bindings(m);
 
     MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
@@ -6082,6 +6123,8 @@ void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_co
                       vertexCount:vertex_count
                     instanceCount:instance_count
                      baseInstance:first_instance];
+    if (m->profile_gpu_frame != 0u)
+        m->profile_pass_draws++;
 }
 
 bool reopen_render_pass(s_metal_state *m)
@@ -6151,7 +6194,7 @@ bool reopen_render_pass(s_metal_state *m)
         [enc waitForFence:m->storage_fence beforeStages:MTLRenderStageVertex];
         m->storage_fence_pending = false;
     }
-    mark_live_buffers_resident_render(m, enc);
+    m->render_bda_marked = false;
     m->render_bindings_dirty = true;
     flush_render_bindings(m);
     occlusion_resume(m);
@@ -6311,6 +6354,10 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
         return;
     }
 
+    if (!m->render_bda_marked) {
+        mark_live_buffers_resident_render(m, m->render_enc);
+        m->render_bda_marked = true;
+    }
     flush_render_bindings(m);
 
     MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
@@ -6327,6 +6374,8 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
                            instanceCount:instance_count
                               baseVertex:vertex_offset
                             baseInstance:first_instance];
+    if (m->profile_gpu_frame != 0u)
+        m->profile_pass_draws++;
 }
 
 void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
@@ -6342,6 +6391,10 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
             log_text(m, "metal: cmd_dispatch without bound compute pipeline");
             return;
         }
+        if (!m->compute_bda_marked) {
+            mark_live_buffers_resident_compute(m, enc);
+            m->compute_bda_marked = true;
+        }
         flush_compute_bindings(m);
         const uint32_t tx = m->bound_compute_pipeline->tg_x > 0u ? m->bound_compute_pipeline->tg_x : 64u;
         const uint32_t ty = m->bound_compute_pipeline->tg_y > 0u ? m->bound_compute_pipeline->tg_y : 1u;
@@ -6349,6 +6402,8 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
         [enc dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
         m->compute_needs_barrier = true;
+        if (m->profile_gpu_frame != 0u)
+            m->profile_pass_draws++;
     }
 }
 
@@ -6362,6 +6417,8 @@ void op_cmd_memory_barrier(s_gpu_backend *gpu)
             if (m->compute_needs_barrier) {
                 [m->compute_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 m->compute_needs_barrier = false;
+                if (m->profile_gpu_frame != 0u)
+                    m->profile_pass_barriers++;
             }
         } else if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
             [m->render_enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
@@ -7326,6 +7383,8 @@ gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info
             m->has_ds_cache_mutex = (pthread_mutex_init(&m->ds_cache_mutex, 0) == 0);
             m->has_live_buffers_mutex = (pthread_mutex_init(&m->live_buffers_mutex, 0) == 0);
     m->storage_fence = [m->device newFence];
+    if (const char *pg = getenv("HALO3_PROFILE_GPU_FRAME"))
+        m->profile_gpu_frame = (uint32_t)strtoul(pg, 0, 10);
         }
 
         id<MTLDevice> dev = select_metal_device(m, info);
