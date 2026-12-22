@@ -1045,8 +1045,7 @@ ANCHORS: list[tuple[str, str, str]] = [
         "            return 0; // HALO3_PIPELINE_ASYNC: skipped until its shader parts are compiled\n"
         "        pipeline_stats_end(started);\n"
         "    }\n",
-        "    const bool exports = (((vs->flags | (ps != 0 ? ps->flags : 0u)) & k_shader_pack_xenos_memexport) != 0)"
-        " || (g_export.base != 0);\n"
+        "    const bool exports = ((vs->flags | (ps != 0 ? ps->flags : 0u)) & k_shader_pack_xenos_memexport) != 0;\n"
         "    if (replay != 0) {\n"
         "        pipeline = xe_replay_take(replay, g_xe_async && !exports, &pending, started);\n"
         "        if (pending)\n"
@@ -1204,6 +1203,101 @@ ANCHORS: list[tuple[str, str, str]] = [
         "        stages[n++] = { k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };\n"
         "        stages[n++] = { k_gpu_stage_tess_eval, xe_module(vs), 0 };\n"
         "    } else {\n",
+    ),
+    (
+        "xe_vertex_fetch_fill_views_1",
+        "    if (meta.element_count == 0) {\n"
+        "        if (!g_xe_device_addresses)\n"
+        "            memset(views, 0, sizeof(s_gpu_buffer *) * XE_D3D12_VERTEX_STREAMS);\n",
+        "    if (meta.element_count == 0) {\n"
+        "        if (views != 0)\n"
+        "            memset(views, 0, sizeof(s_gpu_buffer *) * XE_D3D12_VERTEX_STREAMS);\n",
+    ),
+    (
+        "xe_vertex_fetch_fill_views_2",
+        "        g_xe_last_vf_template = &cached;\n"
+        "        if (!g_xe_device_addresses)\n"
+        "            memcpy(views, cached.views, sizeof(cached.views));\n",
+        "        g_xe_last_vf_template = &cached;\n"
+        "        if (views != 0)\n"
+        "            memcpy(views, cached.views, sizeof(cached.views));\n",
+    ),
+    (
+        "xe_vertex_fetch_fill_views_3",
+        "            if (!g_xe_device_addresses)\n"
+        "                memset(tpl.views, 0, sizeof(tpl.views));\n"
+        "            for (uint32_t slot = 0; slot < tpl.slot_count; ++slot)\n"
+        "                if (!fill_slot(slot)) return false;\n"
+        "            if (!g_xe_device_addresses)\n"
+        "                memcpy(views, tpl.views, sizeof(tpl.views));\n",
+        "            memset(tpl.views, 0, sizeof(tpl.views));\n"
+        "            for (uint32_t slot = 0; slot < tpl.slot_count; ++slot)\n"
+        "                if (!fill_slot(slot)) return false;\n"
+        "            if (views != 0)\n"
+        "                memcpy(views, tpl.views, sizeof(tpl.views));\n",
+    ),
+    (
+        "xe_vertex_fetch_fill_views_4",
+        "    if (declaration == 0) {\n"
+        "        if (!g_xe_device_addresses)\n"
+        "            memset(views, 0, sizeof(s_gpu_buffer *) * XE_D3D12_VERTEX_STREAMS);\n",
+        "    if (declaration == 0) {\n"
+        "        if (views != 0)\n"
+        "            memset(views, 0, sizeof(s_gpu_buffer *) * XE_D3D12_VERTEX_STREAMS);\n",
+    ),
+    (
+        "xe_vertex_fetch_fill_views_5",
+        "    tpl.slot_count = slots;\n"
+        "    if (!g_xe_device_addresses)\n"
+        "        memcpy(views, tpl.views, sizeof(tpl.views));\n",
+        "    tpl.slot_count = slots;\n"
+        "    if (views != 0)\n"
+        "        memcpy(views, tpl.views, sizeof(tpl.views));\n",
+    ),
+    (
+        "xe_bind_bda_residency",
+        "    if (memory_views) {\n"
+        "        static s_gpu_buffer *const k_no_streams[XE_D3D12_VERTEX_STREAMS] = {};\n"
+        "        static s_gpu_buffer *const k_no_exports[XE_D3D12_MEMEXPORT_BUFFERS] = {};\n"
+        "        gpu_cmd_xenos_bind_memory(g_gpu, pipeline, vertex_fetch != 0 && stream_views != 0 ? stream_views : k_no_streams,\n"
+        "                                  has_memexport ? export_views : k_no_exports);\n"
+        "    }\n",
+        "    if (memory_views || (g_xe_device_addresses && vertex_fetch != 0 && stream_views != 0)) {\n"
+        "        static s_gpu_buffer *const k_no_streams[XE_D3D12_VERTEX_STREAMS] = {};\n"
+        "        static s_gpu_buffer *const k_no_exports[XE_D3D12_MEMEXPORT_BUFFERS] = {};\n"
+        "        gpu_cmd_xenos_bind_memory(g_gpu, pipeline, vertex_fetch != 0 && stream_views != 0 ? stream_views : k_no_streams,\n"
+        "                                  (memory_views && has_memexport) ? export_views : k_no_exports);\n"
+        "    }\n",
+    ),
+    (
+        "evict_stale_gpu_resources_fast",
+        "    const uint32_t rate = configured_frame_rate();\n"
+        "    uint32_t idle_frames = (rate != 0u ? rate : 120u) * 45u;\n"
+        "    if (idle_frames < 2700u)\n"
+        "        idle_frames = 2700u;\n"
+        "    if (idle_frames > 10800u)\n"
+        "        idle_frames = 10800u;\n"
+        "    const uint32_t now = g_presented;\n"
+        "    if (now < idle_frames)\n"
+        "        return;\n\n"
+        "    constexpr uint32_t k_scan_budget = 64u;\n"
+        "    constexpr uint32_t k_evict_cap = 8u;\n",
+        "    (void)configured_frame_rate();\n"
+        "    const uint32_t idle_frames = 300u;\n"
+        "    const uint32_t now = g_presented;\n"
+        "    if (now < idle_frames)\n"
+        "        return;\n\n"
+        "    constexpr uint32_t k_scan_budget = 256u;\n"
+        "    constexpr uint32_t k_evict_cap = 64u;\n",
+    ),
+    (
+        "xenos_evict_stale_buffers_fast",
+        "    constexpr uint32_t k_scan_budget = 64u;\n"
+        "    constexpr uint32_t k_evict_cap = 8u;\n"
+        "    if (g_xe_buf_evict_cursor >= g_xe_buffers.count)\n",
+        "    constexpr uint32_t k_scan_budget = 256u;\n"
+        "    constexpr uint32_t k_evict_cap = 64u;\n"
+        "    if (g_xe_buf_evict_cursor >= g_xe_buffers.count)\n",
     ),
 ]
 

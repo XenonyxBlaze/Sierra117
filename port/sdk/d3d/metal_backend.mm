@@ -59,6 +59,8 @@ struct s_gpu_buffer {
     void *owner;
     uint32_t uploads;
     uint32_t upload_serial;
+    uint64_t resident_render_serial;
+    uint64_t resident_compute_serial;
 };
 
 struct s_gpu_image {
@@ -816,6 +818,7 @@ struct s_metal_state {
     uint32_t bound_index_type;
     id<MTLBuffer> xenos_streams[GPU_XENOS_STREAM_VIEWS];
     id<MTLBuffer> xenos_exports[GPU_XENOS_EXPORT_VIEWS];
+    s_gpu_buffer *xenos_stream_bufs[GPU_XENOS_STREAM_VIEWS];
     bool has_xenos_memory;
     bool render_bindings_dirty;
     bool compute_bindings_dirty;
@@ -868,6 +871,8 @@ struct s_metal_state {
     bool storage_fence_pending;
     bool render_bda_marked;
     bool compute_bda_marked;
+    uint64_t render_pass_serial;
+    uint64_t compute_pass_serial;
     uint32_t profile_gpu_frame;
     uint32_t profile_pass_idx;
     uint32_t profile_pass_draws;
@@ -1841,6 +1846,9 @@ id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char
     m->encoder_kind = k_encoder_compute;
     m->compute_bindings_dirty = true;
     m->compute_bda_marked = false;
+    m->compute_pass_serial++;
+    if (m->compute_pass_serial == 0u)
+        m->compute_pass_serial = 1u;
     if (m->storage_fence != nil && m->storage_fence_pending) {
         [m->compute_enc waitForFence:m->storage_fence];
         m->storage_fence_pending = false;
@@ -2374,7 +2382,7 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
         buf->resource_options = options;
         buf->owner = m;
         buf->mapped = (memory_usage != k_gpu_memory_gpu) ? mtl_buf.contents : 0;
-        if ((usage & (k_gpu_buffer_vertex | k_gpu_buffer_storage)) != 0u) {
+        if ((usage & k_gpu_buffer_storage) != 0u && usage != k_gpu_buffer_storage) {
             track_live_buffer(m, buf);
             mark_single_buffer_resident_if_active(m, mtl_buf, usage);
         }
@@ -3926,6 +3934,18 @@ void apply_xenos_memory_compute(s_metal_state *m)
 {
     if (m == 0 || m->compute_enc == nil || !m->has_xenos_memory)
         return;
+    if (m->has_bda) {
+        if (m->compute_pass_serial == 0u)
+            m->compute_pass_serial = 1u;
+        for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++) {
+            s_gpu_buffer *b = m->xenos_stream_bufs[s];
+            if (b != 0 && b->buffer != nil && b->resident_compute_serial != m->compute_pass_serial) {
+                b->resident_compute_serial = m->compute_pass_serial;
+                [m->compute_enc useResource:b->buffer usage:MTLResourceUsageRead];
+            }
+        }
+        return;
+    }
     for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++)
         [m->compute_enc setBuffer:m->xenos_streams[s] offset:0 atIndex:6u + s];
     for (uint32_t e = 0u; e < GPU_XENOS_EXPORT_VIEWS; e++)
@@ -4003,6 +4023,8 @@ void flush_compute_bindings(s_metal_state *m)
     m->compute_bindings_dirty = false;
 }
 
+bool reopen_render_pass(s_metal_state *m);
+
 gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct s_gpu_image_region *regions,
                            uint32_t region_count, const void *data, uint32_t size)
 {
@@ -4022,7 +4044,8 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
 
     const bool pending = (image->upload_serial == m->frame_serial && m->recording != 0u);
     const bool use_upload_cb = (m->recording != 0u) && (!image->used || pending);
-    const bool defer = (m->recording != 0u) && (m->rendering == 0u || use_upload_cb);
+    const bool defer = (m->recording != 0u);
+    const bool reopen_pass = defer && !use_upload_cb && (m->rendering != 0u);
 
     @autoreleasepool {
         if (image->packed16_rgba8) {
@@ -4046,8 +4069,23 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
                         }
                     }
                 }
-                id<MTLBlitCommandEncoder> blit = use_upload_cb ? ensure_upload_blit(m)
-                                                               : ensure_blit_encoder(m, "image_upload_p16");
+                id<MTLBlitCommandEncoder> blit = nil;
+                if (use_upload_cb) {
+                    blit = ensure_upload_blit(m);
+                } else if (reopen_pass) {
+                    end_active_encoder(m);
+                    blit = [m->active_cb blitCommandEncoder];
+                    if (blit != nil) {
+                        m->blit_enc = blit;
+                        m->encoder_kind = k_encoder_blit;
+                        if (m->storage_fence != nil && m->storage_fence_pending) {
+                            [blit waitForFence:m->storage_fence];
+                            m->storage_fence_pending = false;
+                        }
+                    }
+                } else {
+                    blit = ensure_blit_encoder(m, "image_upload_p16");
+                }
                 if (blit != nil) {
                     s_metal_frame &f = m->frames[m->frame_index];
                     for (uint32_t i = 0u; i < region_count; i++) {
@@ -4090,7 +4128,10 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
                     image->used = true;
                     if (use_upload_cb)
                         image->upload_serial = m->frame_serial;
-                    image->used = true;
+                    if (reopen_pass) {
+                        end_active_encoder(m);
+                        reopen_render_pass(m);
+                    }
                     m->stats.deferred_uploads++;
                     return k_gpu_ok;
                 }
@@ -4160,7 +4201,22 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
         id<MTLBlitCommandEncoder> blit = nil;
         bool using_deferred = false;
         if (defer) {
-            blit = use_upload_cb ? ensure_upload_blit(m) : ensure_blit_encoder(m, "image_upload");
+            if (use_upload_cb) {
+                blit = ensure_upload_blit(m);
+            } else if (reopen_pass) {
+                end_active_encoder(m);
+                blit = [m->active_cb blitCommandEncoder];
+                if (blit != nil) {
+                    m->blit_enc = blit;
+                    m->encoder_kind = k_encoder_blit;
+                    if (m->storage_fence != nil && m->storage_fence_pending) {
+                        [blit waitForFence:m->storage_fence];
+                        m->storage_fence_pending = false;
+                    }
+                }
+            } else {
+                blit = ensure_blit_encoder(m, "image_upload");
+            }
             if (blit != nil) {
                 s_metal_frame &f = m->frames[m->frame_index];
                 staging = staging_ring_alloc(m, f, size, 256u, &staging_off);
@@ -4208,6 +4264,10 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct 
             image->used = true;
             if (use_upload_cb)
                 image->upload_serial = m->frame_serial;
+            if (reopen_pass) {
+                end_active_encoder(m);
+                reopen_render_pass(m);
+            }
             m->stats.deferred_uploads++;
             return k_gpu_ok;
         }
@@ -5488,6 +5548,9 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
             m->storage_fence_pending = false;
         }
         m->render_bda_marked = false;
+        m->render_pass_serial++;
+        if (m->render_pass_serial == 0u)
+            m->render_pass_serial = 1u;
 
         m->viewport = MTLViewport{ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
         m->has_viewport = true;
@@ -6078,13 +6141,49 @@ void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline
     s_metal_state *m = mtl(gpu);
     if (m == 0)
         return;
-    for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++)
+    const bool is_compute = pipeline != 0 && pipeline->is_compute;
+    if (m->has_bda) {
+        m->has_xenos_memory = true;
+        for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++)
+            m->xenos_stream_bufs[s] = streams != 0 ? streams[s] : 0;
+        if (is_compute) {
+            if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil) {
+                if (m->compute_pass_serial == 0u)
+                    m->compute_pass_serial = 1u;
+                for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++) {
+                    s_gpu_buffer *b = m->xenos_stream_bufs[s];
+                    if (b != 0 && b->buffer != nil && b->resident_compute_serial != m->compute_pass_serial) {
+                        b->resident_compute_serial = m->compute_pass_serial;
+                        [m->compute_enc useResource:b->buffer usage:MTLResourceUsageRead];
+                    }
+                }
+            } else {
+                m->compute_bindings_dirty = true;
+            }
+        } else if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
+            if (m->render_pass_serial == 0u)
+                m->render_pass_serial = 1u;
+            for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++) {
+                s_gpu_buffer *b = m->xenos_stream_bufs[s];
+                if (b != 0 && b->buffer != nil && b->resident_render_serial != m->render_pass_serial) {
+                    b->resident_render_serial = m->render_pass_serial;
+                    [m->render_enc useResource:b->buffer
+                                         usage:MTLResourceUsageRead
+                                        stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+                }
+            }
+        }
+        return;
+    }
+
+    for (uint32_t s = 0u; s < GPU_XENOS_STREAM_VIEWS; s++) {
+        m->xenos_stream_bufs[s] = streams != 0 ? streams[s] : 0;
         m->xenos_streams[s] = (streams != 0 && streams[s] != 0) ? streams[s]->buffer : nil;
+    }
     for (uint32_t e = 0u; e < GPU_XENOS_EXPORT_VIEWS; e++)
         m->xenos_exports[e] = (exports != 0 && exports[e] != 0) ? exports[e]->buffer : nil;
     m->has_xenos_memory = true;
 
-    const bool is_compute = pipeline != 0 && pipeline->is_compute;
     if (is_compute) {
         if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil)
             apply_xenos_memory_compute(m);
@@ -6195,6 +6294,9 @@ bool reopen_render_pass(s_metal_state *m)
         m->storage_fence_pending = false;
     }
     m->render_bda_marked = false;
+    m->render_pass_serial++;
+    if (m->render_pass_serial == 0u)
+        m->render_pass_serial = 1u;
     m->render_bindings_dirty = true;
     flush_render_bindings(m);
     occlusion_resume(m);
