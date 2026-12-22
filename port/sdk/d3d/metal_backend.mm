@@ -7,6 +7,12 @@
 #include "metal_backend.h"
 #include "metal_water_tess.h"
 
+#include <mach/mach.h>
+#include <sys/resource.h>
+#include <time.h>
+
+extern "C" void port_darwin_set_window_title_perf(const char *title) __attribute__((weak));
+
 #if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-const-variable"
@@ -4893,6 +4899,135 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
                 if (m->binary_archive_pending_adds >= k_binary_archive_frame_flush_adds ||
                     m->binary_archive_quiet_frames >= k_binary_archive_quiet_frames) {
                     persist_binary_archive_locked(m);
+                }
+            }
+        }
+        {
+            const char *perf_env = getenv("HALO3_PERF_TELEMETRY");
+            if (perf_env == 0 || perf_env[0] != '0') {
+                static struct {
+                    bool init;
+                    uint64_t start_ns;
+                    uint64_t prev_frame_ns;
+                    uint64_t win_start_ns;
+                    double prev_cpu_sec;
+                    uint32_t prev_pso;
+                    uint32_t frame_num;
+                    uint32_t win_hitches;
+                    uint32_t total_hitches;
+                    FILE *fp;
+                    std::vector<double> win_ms;
+                } s_perf = {};
+
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+
+                auto get_cpu_sec = []() -> double {
+                    struct rusage ru;
+                    if (getrusage(RUSAGE_SELF, &ru) != 0)
+                        return 0.0;
+                    return (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec * 1e-6 +
+                           (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec * 1e-6;
+                };
+                auto get_rss_mb = []() -> uint32_t {
+                    mach_task_basic_info_data_t info;
+                    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+                    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+                        return (uint32_t)(info.resident_size / (1024ull * 1024ull));
+                    return 0u;
+                };
+
+                if (!s_perf.init) {
+                    s_perf.init = true;
+                    s_perf.start_ns = now_ns;
+                    s_perf.prev_frame_ns = now_ns;
+                    s_perf.win_start_ns = now_ns;
+                    s_perf.prev_cpu_sec = get_cpu_sec();
+                    s_perf.prev_pso = __atomic_load_n(&m->pipelines_created, __ATOMIC_RELAXED);
+                    s_perf.win_ms.reserve(256u);
+
+                    const char *custom_log = getenv("HALO3_PERF_LOG");
+                    char path_buf[1024] = {};
+                    if (custom_log != 0 && custom_log[0] != '\0') {
+                        snprintf(path_buf, sizeof(path_buf), "%s", custom_log);
+                    } else if (const char *home = getenv("HOME")) {
+                        snprintf(path_buf, sizeof(path_buf),
+                                 "%s/Library/Application Support/halo3/perf_latest.tsv", home);
+                    }
+                    if (path_buf[0] != '\0') {
+                        s_perf.fp = fopen(path_buf, "w");
+                        if (s_perf.fp != 0) {
+                            fprintf(s_perf.fp,
+                                    "sec\tfps\tavg_ms\tp99_ms\tworst_ms\tgpu_ms\tcpu_pct\trss_mb\tvram_mb\tpso_delta\tpso_total\thitches\n");
+                            fflush(s_perf.fp);
+                        }
+                    }
+                } else {
+                    s_perf.frame_num++;
+                    const double frame_ms = (double)(now_ns - s_perf.prev_frame_ns) * 1e-6;
+                    s_perf.prev_frame_ns = now_ns;
+                    if (s_perf.win_ms.size() < 2048u)
+                        s_perf.win_ms.push_back(frame_ms);
+
+                    const uint32_t cur_pso = __atomic_load_n(&m->pipelines_created, __ATOMIC_RELAXED);
+                    if (frame_ms >= 100.0) {
+                        s_perf.win_hitches++;
+                        s_perf.total_hitches++;
+                        const uint32_t vram_mb =
+                            (uint32_t)([m->device currentAllocatedSize] / (1024ull * 1024ull));
+                        fprintf(stderr,
+                                "[perf-hitch] frame=%u wall=%.1fms gpu=%.1fms pso_total=%u rss=%uMB vram=%uMB\n",
+                                s_perf.frame_num, frame_ms, (double)m->stats.gpu_frame_ms, cur_pso, get_rss_mb(),
+                                vram_mb);
+                    }
+
+                    const double win_sec = (double)(now_ns - s_perf.win_start_ns) * 1e-9;
+                    if (win_sec >= 1.0 && !s_perf.win_ms.empty()) {
+                        const double elapsed_sec = (double)(now_ns - s_perf.start_ns) * 1e-9;
+                        const size_t n = s_perf.win_ms.size();
+                        double sum_ms = 0.0;
+                        for (double v : s_perf.win_ms)
+                            sum_ms += v;
+                        std::sort(s_perf.win_ms.begin(), s_perf.win_ms.end());
+                        const double avg_ms = sum_ms / (double)n;
+                        const double p99_ms = s_perf.win_ms[(n * 99u) / 100u];
+                        const double worst_ms = s_perf.win_ms.back();
+                        const double fps = (double)n / win_sec;
+                        const double cur_cpu = get_cpu_sec();
+                        const double cpu_pct = ((cur_cpu - s_perf.prev_cpu_sec) / win_sec) * 100.0;
+                        const uint32_t rss_mb = get_rss_mb();
+                        const uint32_t vram_mb =
+                            (uint32_t)([m->device currentAllocatedSize] / (1024ull * 1024ull));
+                        const uint32_t pso_delta = cur_pso - s_perf.prev_pso;
+                        const double gpu_ms = (double)m->stats.gpu_frame_ms;
+
+                        if (s_perf.fp != 0) {
+                            fprintf(s_perf.fp,
+                                    "%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.1f\t%u\t%u\t%u\t%u\t%u\n",
+                                    elapsed_sec, fps, avg_ms, p99_ms, worst_ms, gpu_ms, cpu_pct, rss_mb, vram_mb,
+                                    pso_delta, cur_pso, s_perf.win_hitches);
+                            fflush(s_perf.fp);
+                        }
+                        if (getenv("HALO3_PERF_QUIET") == 0) {
+                            fprintf(stderr,
+                                    "[perf] t=%.1fs | %.1f FPS (avg %.1fms p99 %.1fms worst %.1fms) | GPU %.1fms | CPU %.0f%% | RAM %uMB | VRAM %uMB | PSO +%u (%u) | hitches %u\n",
+                                    elapsed_sec, fps, avg_ms, p99_ms, worst_ms, gpu_ms, cpu_pct, rss_mb, vram_mb,
+                                    pso_delta, cur_pso, s_perf.total_hitches);
+                        }
+                        if (port_darwin_set_window_title_perf != 0) {
+                            char title[192];
+                            snprintf(title, sizeof(title),
+                                     "Halo 3 | %.1f FPS | GPU %.1fms | CPU %.0f%% | RAM %uMB | VRAM %uMB | Hitches %u",
+                                     fps, gpu_ms, cpu_pct, rss_mb, vram_mb, s_perf.total_hitches);
+                            port_darwin_set_window_title_perf(title);
+                        }
+                        s_perf.win_start_ns = now_ns;
+                        s_perf.prev_cpu_sec = cur_cpu;
+                        s_perf.prev_pso = cur_pso;
+                        s_perf.win_hitches = 0u;
+                        s_perf.win_ms.clear();
+                    }
                 }
             }
         }
