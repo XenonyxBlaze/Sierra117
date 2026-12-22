@@ -96,6 +96,16 @@ struct s_metal_helper_pipeline {
     id<MTLComputePipelineState> pso;
 };
 
+struct s_metal_clear_pipeline_entry {
+    uint32_t color_count;
+    uint32_t color_mask;
+    MTLPixelFormat color_formats[GPU_MAX_COLOR_ATTACHMENTS];
+    MTLPixelFormat depth_format;
+    MTLPixelFormat stencil_format;
+    bool has_color;
+    id<MTLRenderPipelineState> pso;
+};
+
 struct s_metal_sampler {
     id<MTLSamplerState> state;
 };
@@ -819,6 +829,9 @@ struct s_metal_state {
     id<MTLSamplerState> blit_sampler;
     id<MTLRenderPipelineState> blit_pso;
     MTLPixelFormat blit_pso_format;
+    id<MTLFunction> clear_vs;
+    id<MTLFunction> clear_fs;
+    std::vector<s_metal_clear_pipeline_entry> clear_pipelines;
     id<MTLComputePipelineState> water_tess_pso;
     bool water_tess_pso_attempted;
 
@@ -1981,6 +1994,9 @@ void op_destroy(s_gpu_backend *gpu)
             m->blit_sampler = nil;
             m->blit_vs = nil;
             m->blit_fs = nil;
+            m->clear_pipelines.clear();
+            m->clear_vs = nil;
+            m->clear_fs = nil;
             m->water_tess_pso = nil;
             m->water_tess_pso_attempted = false;
         }
@@ -5373,14 +5389,200 @@ void op_cmd_end_rendering(s_gpu_backend *gpu)
     }
 }
 
+static id<MTLRenderPipelineState> ensure_clear_pipeline(s_metal_state *m, const struct s_gpu_clear *clear,
+                                                        bool has_color)
+{
+    if (m == 0 || m->device == nil || clear == 0)
+        return nil;
+
+    const uint32_t color_count =
+        m->rendering_color_count <= GPU_MAX_COLOR_ATTACHMENTS ? m->rendering_color_count : GPU_MAX_COLOR_ATTACHMENTS;
+    const uint32_t color_mask = has_color ? (clear->color_mask & ((1u << color_count) - 1u)) : 0u;
+
+    MTLPixelFormat color_formats[GPU_MAX_COLOR_ATTACHMENTS] = {};
+    for (uint32_t i = 0u; i < color_count; i++) {
+        s_gpu_image *img = m->rendering_colors[i];
+        color_formats[i] = (img != 0 && img->texture != nil) ? img->pixel_format : MTLPixelFormatInvalid;
+    }
+    MTLPixelFormat depth_format = MTLPixelFormatInvalid;
+    MTLPixelFormat stencil_format = MTLPixelFormatInvalid;
+    if (m->rendering_depth != 0 && m->rendering_depth->texture != nil) {
+        depth_format = m->rendering_depth->pixel_format;
+        if (format_is_depth_stencil(m->rendering_depth->desc.format) ||
+            depth_format == MTLPixelFormatDepth24Unorm_Stencil8 ||
+            depth_format == MTLPixelFormatDepth32Float_Stencil8) {
+            stencil_format = depth_format;
+        }
+    }
+
+    for (const s_metal_clear_pipeline_entry &entry : m->clear_pipelines) {
+        if (entry.color_count == color_count && entry.color_mask == color_mask && entry.has_color == has_color &&
+            entry.depth_format == depth_format && entry.stencil_format == stencil_format &&
+            memcmp(entry.color_formats, color_formats, sizeof(color_formats)) == 0) {
+            return entry.pso;
+        }
+    }
+
+    if (m->clear_vs == nil || m->clear_fs == nil) {
+        static const char k_clear_msl[] =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct VsOut { float4 pos [[position]]; };\n"
+            "struct ClearParams { float4 color; float depth; };\n"
+            "vertex VsOut clear_vs(uint vid [[vertex_id]], constant ClearParams &p [[buffer(0)]]) {\n"
+            "    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+            "    VsOut o;\n"
+            "    o.pos = float4(pos, p.depth, 1.0);\n"
+            "    return o;\n"
+            "}\n"
+            "struct FsOut {\n"
+            "    float4 c0 [[color(0)]];\n"
+            "    float4 c1 [[color(1)]];\n"
+            "    float4 c2 [[color(2)]];\n"
+            "    float4 c3 [[color(3)]];\n"
+            "};\n"
+            "fragment FsOut clear_fs(constant ClearParams &p [[buffer(0)]]) {\n"
+            "    FsOut o;\n"
+            "    o.c0 = p.color;\n"
+            "    o.c1 = p.color;\n"
+            "    o.c2 = p.color;\n"
+            "    o.c3 = p.color;\n"
+            "    return o;\n"
+            "}\n";
+        s_metal_shader *sh = compile_msl_shader(m, k_clear_msl, sizeof(k_clear_msl) - 1u, "clear_vs");
+        if (sh == 0)
+            return nil;
+        m->clear_vs = resolve_shader_function(m, sh, "clear_vs");
+        m->clear_fs = resolve_shader_function(m, sh, "clear_fs");
+        delete sh;
+        if (m->clear_vs == nil || m->clear_fs == nil)
+            return nil;
+    }
+
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = m->clear_vs;
+    rpd.fragmentFunction = has_color ? m->clear_fs : nil;
+    for (uint32_t i = 0u; i < color_count; i++) {
+        rpd.colorAttachments[i].pixelFormat = color_formats[i];
+        rpd.colorAttachments[i].writeMask =
+            (color_formats[i] != MTLPixelFormatInvalid && (color_mask & (1u << i)) != 0u)
+                ? MTLColorWriteMaskAll
+                : MTLColorWriteMaskNone;
+    }
+    rpd.depthAttachmentPixelFormat = depth_format;
+    rpd.stencilAttachmentPixelFormat = stencil_format;
+
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = create_render_pso_locked(m, rpd, &err);
+    if (pso == nil) {
+        log_text(m, "metal: clear render pipeline failed: %s",
+                 err != nil ? err.localizedDescription.UTF8String : "unknown error");
+        return nil;
+    }
+
+    s_metal_clear_pipeline_entry entry = {};
+    entry.color_count = color_count;
+    entry.color_mask = color_mask;
+    memcpy(entry.color_formats, color_formats, sizeof(color_formats));
+    entry.depth_format = depth_format;
+    entry.stencil_format = stencil_format;
+    entry.has_color = has_color;
+    entry.pso = pso;
+    m->clear_pipelines.push_back(entry);
+    return pso;
+}
+
 void op_cmd_clear_attachments(s_gpu_backend *gpu, const struct s_gpu_clear *clear, const int32_t *rects,
                               uint32_t rect_count)
 {
-    // TODO(phase3)
-    (void)gpu;
-    (void)clear;
-    (void)rects;
-    (void)rect_count;
+    s_metal_state *m = mtl(gpu);
+    if (m == 0 || m->recording == 0u || m->rendering == 0u || m->render_enc == nil || clear == 0)
+        return;
+    if (m->rendering_width == 0u || m->rendering_height == 0u)
+        return;
+
+    const bool clear_color = (clear->flags & k_gpu_clear_color) != 0u && clear->color_mask != 0u;
+    const bool clear_depth = (clear->flags & k_gpu_clear_depth) != 0u && m->rendering_depth != 0;
+    const bool clear_stencil = (clear->flags & k_gpu_clear_stencil) != 0u && m->rendering_depth != 0;
+    if (!clear_color && !clear_depth && !clear_stencil)
+        return;
+
+    @autoreleasepool {
+        id<MTLRenderPipelineState> pso = ensure_clear_pipeline(m, clear, clear_color);
+        if (pso == nil)
+            return;
+
+        s_gpu_graphics_state ds_st = {};
+        if (clear_depth) {
+            ds_st.depth_test = 1u;
+            ds_st.depth_write = 1u;
+            ds_st.depth_compare = k_gpu_compare_always;
+        }
+        if (clear_stencil) {
+            ds_st.stencil_test = 1u;
+            const s_gpu_stencil_face replace_face = {
+                k_gpu_stencil_replace, k_gpu_stencil_replace, k_gpu_stencil_replace,
+                k_gpu_compare_always, 0xFFu, 0xFFu, 0u
+            };
+            ds_st.stencil_front = replace_face;
+            ds_st.stencil_back = replace_face;
+        }
+        id<MTLDepthStencilState> ds_state = get_depth_stencil_state(m, ds_st);
+
+        occlusion_suspend(m);
+
+        id<MTLRenderCommandEncoder> enc = m->render_enc;
+        [enc setRenderPipelineState:pso];
+        if (ds_state != nil)
+            [enc setDepthStencilState:ds_state];
+        if (clear_stencil)
+            [enc setStencilReferenceValue:clear->stencil];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
+        [enc setViewport:MTLViewport{ 0.0, 0.0, (double)m->rendering_width, (double)m->rendering_height, 0.0, 1.0 }];
+
+        struct {
+            float color[4];
+            float depth;
+            float pad[3];
+        } params = {
+            { clear->color[0], clear->color[1], clear->color[2], clear->color[3] },
+            clear->depth,
+            { 0.0f, 0.0f, 0.0f }
+        };
+        [enc setVertexBytes:&params length:sizeof(params) atIndex:0];
+        if (clear_color)
+            [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
+
+        const int32_t w = (int32_t)m->rendering_width;
+        const int32_t h = (int32_t)m->rendering_height;
+        if (rect_count == 0u || rects == 0) {
+            [enc setScissorRect:MTLScissorRect{ 0u, 0u, m->rendering_width, m->rendering_height }];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        } else {
+            for (uint32_t i = 0u; i < rect_count; i++) {
+                int32_t x0 = rects[i * 4u + 0u];
+                int32_t y0 = rects[i * 4u + 1u];
+                int32_t x1 = rects[i * 4u + 2u];
+                int32_t y1 = rects[i * 4u + 3u];
+                if (x0 < 0) x0 = 0;
+                if (y0 < 0) y0 = 0;
+                if (x1 > w) x1 = w;
+                if (y1 > h) y1 = h;
+                if (x1 > x0 && y1 > y0) {
+                    [enc setScissorRect:MTLScissorRect{
+                        (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)
+                    }];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+            }
+        }
+
+        occlusion_resume(m);
+        m->render_bindings_dirty = true;
+        flush_render_bindings(m);
+    }
 }
 
 bool ensure_blit_pipeline(s_metal_state *m, MTLPixelFormat dst_format)

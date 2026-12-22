@@ -1014,6 +1014,13 @@ ANCHORS: list[tuple[str, str, str]] = [
         "    }\n",
     ),
     (
+        "target_res_scale_half_res",
+        "    if (surface->width <= g_back_buffer_width / 4u && surface->height <= g_back_buffer_height / 4u)\n"
+        "        return 1u;\n",
+        "    if (surface->width <= g_back_buffer_width / 2u && surface->height <= g_back_buffer_height / 2u)\n"
+        "        return 1u;\n",
+    ),
+    (
         "xe_pipeline_monolithic_metal_tess",
         "    if (kind == k_xe_pipeline_tessellated) {\n"
         "        const uint32_t tess_vs = shader_pack_xenos_helper(g_pack, 0), tess_tcs = shader_pack_xenos_helper(g_pack, 1);\n"
