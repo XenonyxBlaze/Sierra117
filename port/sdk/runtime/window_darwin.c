@@ -681,3 +681,24 @@ void port_window_close(void)
         port_sdl3_window_destroy(win);
     }
 }
+
+static void darwin_set_title_on_main(void *raw)
+{
+    char *title = (char *)raw;
+    port_sdl3_window *win = __atomic_load_n(&g_win, __ATOMIC_ACQUIRE);
+    if (win != 0) {
+        SDL_Window *sdl_win = (SDL_Window *)port_sdl3_window_sdl_handle(win);
+        if (sdl_win != 0)
+            SDL_SetWindowTitle(sdl_win, title);
+    }
+    free(title);
+}
+
+void port_darwin_set_window_title_perf(const char *title)
+{
+    if (title == 0 || __atomic_load_n(&g_win, __ATOMIC_ACQUIRE) == 0)
+        return;
+    char *copy = strdup(title);
+    if (copy != 0)
+        dispatch_async_f(dispatch_get_main_queue(), copy, darwin_set_title_on_main);
+}
