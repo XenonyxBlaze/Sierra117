@@ -911,6 +911,9 @@ struct s_metal_state {
     uint32_t profile_pass_draws;
     uint32_t profile_pass_barriers;
     s_metal_render_enc_cache enc_cache;
+    double perf_begin_wait_ms;
+    double perf_acquire_ms;
+    double perf_end_wait_ms;
 };
 
 inline void reset_render_enc_cache(s_metal_state *m)
@@ -5103,7 +5106,14 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
             m->frame_index = (m->frame_index + 1u) % m->frame_count;
         s_metal_frame &f = m->frames[m->frame_index];
 
+        struct timespec bw_t0, bw_t1;
+        clock_gettime(CLOCK_MONOTONIC, &bw_t0);
         dispatch_semaphore_wait(f.semaphore, DISPATCH_TIME_FOREVER);
+        clock_gettime(CLOCK_MONOTONIC, &bw_t1);
+        m->perf_begin_wait_ms =
+            ((double)(bw_t1.tv_sec - bw_t0.tv_sec) * 1000.0) + ((double)(bw_t1.tv_nsec - bw_t0.tv_nsec) * 1e-6);
+        m->perf_acquire_ms = 0.0;
+        m->perf_end_wait_ms = 0.0;
         f.semaphore_acquired = true;
 
         if (f.serial != 0u)
@@ -5192,6 +5202,8 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
     }
 
     @autoreleasepool {
+        struct timespec ew_t0, ew_t1;
+        clock_gettime(CLOCK_MONOTONIC, &ew_t0);
         end_active_encoder(m);
         m->occlusion_active = 0u;
         m->rendering = 0u;
@@ -5254,6 +5266,9 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
             [cb waitUntilCompleted];
             mark_serial_completed(m, cb_serial);
         }
+        clock_gettime(CLOCK_MONOTONIC, &ew_t1);
+        m->perf_end_wait_ms =
+            ((double)(ew_t1.tv_sec - ew_t0.tv_sec) * 1000.0) + ((double)(ew_t1.tv_nsec - ew_t0.tv_nsec) * 1e-6);
         if (cb.error != nil) {
             log_text(m, "metal: command buffer execution failed: %s",
                      cb.error.localizedDescription.UTF8String);
@@ -5284,6 +5299,7 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
                     uint32_t win_hitches;
                     uint32_t total_hitches;
                     FILE *fp;
+                    FILE *hitch_fp;
                     std::vector<double> win_ms;
                 } s_perf = {};
 
@@ -5330,6 +5346,14 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
                                     "sec\tfps\tavg_ms\tp99_ms\tworst_ms\tgpu_ms\tcpu_pct\trss_mb\tvram_mb\tpso_delta\tpso_total\thitches\n");
                             fflush(s_perf.fp);
                         }
+                        if (custom_log == 0 || custom_log[0] == '\0') {
+                            if (const char *home = getenv("HOME")) {
+                                char hitch_path[1024] = {};
+                                snprintf(hitch_path, sizeof(hitch_path),
+                                         "%s/Library/Application Support/halo3/perf_hitches.log", home);
+                                s_perf.hitch_fp = fopen(hitch_path, "w");
+                            }
+                        }
                     }
                 } else {
                     s_perf.frame_num++;
@@ -5344,10 +5368,20 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
                         s_perf.total_hitches++;
                         const uint32_t vram_mb =
                             (uint32_t)([m->device currentAllocatedSize] / (1024ull * 1024ull));
+                        const uint32_t rss_mb = get_rss_mb();
                         fprintf(stderr,
-                                "[perf-hitch] frame=%u wall=%.1fms gpu=%.1fms pso_total=%u rss=%uMB vram=%uMB\n",
-                                s_perf.frame_num, frame_ms, (double)m->stats.gpu_frame_ms, cur_pso, get_rss_mb(),
-                                vram_mb);
+                                "[perf-hitch] frame=%u wall=%.1fms gpu=%.1fms beg_wait=%.1fms acq=%.1fms end=%.1fms pso_total=%u rss=%uMB vram=%uMB\n",
+                                s_perf.frame_num, frame_ms, (double)m->stats.gpu_frame_ms,
+                                m->perf_begin_wait_ms, m->perf_acquire_ms, m->perf_end_wait_ms,
+                                cur_pso, rss_mb, vram_mb);
+                        if (s_perf.hitch_fp != 0) {
+                            fprintf(s_perf.hitch_fp,
+                                    "[perf-hitch] t=%.2fs frame=%u wall=%.1fms gpu=%.1fms beg_wait=%.1fms acq=%.1fms end=%.1fms pso_total=%u rss=%uMB vram=%uMB\n",
+                                    (double)(now_ns - s_perf.start_ns) * 1e-9, s_perf.frame_num, frame_ms,
+                                    (double)m->stats.gpu_frame_ms, m->perf_begin_wait_ms, m->perf_acquire_ms,
+                                    m->perf_end_wait_ms, cur_pso, rss_mb, vram_mb);
+                            fflush(s_perf.hitch_fp);
+                        }
                     }
 
                     const double win_sec = (double)(now_ns - s_perf.win_start_ns) * 1e-9;
@@ -7332,7 +7366,12 @@ gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
     @autoreleasepool {
         release_swapchain_drawable_refs(m);
 
+        struct timespec acq_t0, acq_t1;
+        clock_gettime(CLOCK_MONOTONIC, &acq_t0);
         id<CAMetalDrawable> drawable = [m->layer nextDrawable];
+        clock_gettime(CLOCK_MONOTONIC, &acq_t1);
+        m->perf_acquire_ms +=
+            ((double)(acq_t1.tv_sec - acq_t0.tv_sec) * 1000.0) + ((double)(acq_t1.tv_nsec - acq_t0.tv_nsec) * 1e-6);
         if (drawable == nil || drawable.texture == nil) {
             log_text(m, "metal: [CAMetalLayer nextDrawable] returned nil (timeout or headless surface)");
             return k_gpu_not_ready;
