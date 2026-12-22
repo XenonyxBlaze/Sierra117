@@ -429,6 +429,7 @@ __attribute__((constructor(101))) static void port_early_initialize(void)
     port_auto_discover_env();
 
     port_setenv_default("HALO3_VSYNC", "0");
+    port_setenv_default("HALO3_FPS", "60");
     port_setenv_default("HALO3_PIPELINE_ASYNC", "1");
 
     if (getenv("HALO3_RES_SCALE") == 0 && getenv("HALO3_RESOLUTION") == 0) {

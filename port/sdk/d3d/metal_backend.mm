@@ -813,6 +813,7 @@ struct s_metal_state {
     bool has_live_buffers_mutex;
     std::vector<s_gpu_buffer *> live_buffers;
     std::vector<__unsafe_unretained id<MTLResource>> live_buffers_scratch;
+    std::vector<__unsafe_unretained id<MTLResource>> live_buffers_write_scratch;
     bool has_bda;
 
     // cached objects & lifetimes
@@ -846,6 +847,7 @@ struct s_metal_state {
     bool swapchain_active;
     bool drawable_presented;
     bool present_pending;
+    bool compute_needs_barrier;
 };
 
 struct s_metal_gpu {
@@ -1565,14 +1567,25 @@ void mark_live_buffers_resident_render(s_metal_state *m, id<MTLRenderCommandEnco
     if (m->live_buffers.empty())
         return;
     m->live_buffers_scratch.clear();
+    m->live_buffers_write_scratch.clear();
     m->live_buffers_scratch.reserve(m->live_buffers.size());
     for (s_gpu_buffer *b : m->live_buffers) {
-        if (b != 0 && b->buffer != nil)
-            m->live_buffers_scratch.push_back(b->buffer);
+        if (b != 0 && b->buffer != nil) {
+            if ((b->usage & k_gpu_buffer_storage) != 0u)
+                m->live_buffers_write_scratch.push_back(b->buffer);
+            else
+                m->live_buffers_scratch.push_back(b->buffer);
+        }
     }
     if (!m->live_buffers_scratch.empty()) {
         [enc useResources:m->live_buffers_scratch.data()
                     count:(NSUInteger)m->live_buffers_scratch.size()
+                    usage:MTLResourceUsageRead
+                   stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+    }
+    if (!m->live_buffers_write_scratch.empty()) {
+        [enc useResources:m->live_buffers_write_scratch.data()
+                    count:(NSUInteger)m->live_buffers_write_scratch.size()
                     usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
                    stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
     }
@@ -1586,29 +1599,40 @@ void mark_live_buffers_resident_compute(s_metal_state *m, id<MTLComputeCommandEn
     if (m->live_buffers.empty())
         return;
     m->live_buffers_scratch.clear();
+    m->live_buffers_write_scratch.clear();
     m->live_buffers_scratch.reserve(m->live_buffers.size());
     for (s_gpu_buffer *b : m->live_buffers) {
-        if (b != 0 && b->buffer != nil)
-            m->live_buffers_scratch.push_back(b->buffer);
+        if (b != 0 && b->buffer != nil) {
+            if ((b->usage & k_gpu_buffer_storage) != 0u)
+                m->live_buffers_write_scratch.push_back(b->buffer);
+            else
+                m->live_buffers_scratch.push_back(b->buffer);
+        }
     }
     if (!m->live_buffers_scratch.empty()) {
         [enc useResources:m->live_buffers_scratch.data()
                     count:(NSUInteger)m->live_buffers_scratch.size()
+                    usage:MTLResourceUsageRead];
+    }
+    if (!m->live_buffers_write_scratch.empty()) {
+        [enc useResources:m->live_buffers_write_scratch.data()
+                    count:(NSUInteger)m->live_buffers_write_scratch.size()
                     usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
     }
 }
 
-void mark_single_buffer_resident_if_active(s_metal_state *m, id<MTLBuffer> mtl_buf)
+void mark_single_buffer_resident_if_active(s_metal_state *m, id<MTLBuffer> mtl_buf, uint32_t usage)
 {
     if (m == 0 || !m->has_bda || m->recording == 0 || mtl_buf == nil)
         return;
+    const MTLResourceUsage mtl_usage =
+        (usage & k_gpu_buffer_storage) != 0u ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
     if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
         [m->render_enc useResource:mtl_buf
-                             usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                             usage:mtl_usage
                             stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
     } else if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil) {
-        [m->compute_enc useResource:mtl_buf
-                              usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+        [m->compute_enc useResource:mtl_buf usage:mtl_usage];
     }
 }
 
@@ -1716,6 +1740,7 @@ void end_active_encoder(s_metal_state *m)
         if (m->compute_enc != nil)
             [m->compute_enc endEncoding];
         m->compute_enc = nil;
+        m->compute_needs_barrier = false;
         break;
     case k_encoder_blit:
         if (m->blit_enc != nil)
@@ -1751,7 +1776,7 @@ id<MTLComputeCommandEncoder> ensure_compute_encoder(s_metal_state *m, const char
     if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil)
         return m->compute_enc;
     end_active_encoder(m);
-    m->compute_enc = [m->active_cb computeCommandEncoder];
+    m->compute_enc = [m->active_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     if (m->compute_enc == nil) {
         log_text(m, "metal: computeCommandEncoder failed in %s", caller);
         return nil;
@@ -1961,6 +1986,7 @@ void op_destroy(s_gpu_backend *gpu)
                 }
                 m->live_buffers.clear();
                 m->live_buffers_scratch.clear();
+                m->live_buffers_write_scratch.clear();
             }
             m->current_drawable = nil;
             if (m->swapchain_image != 0) {
@@ -2278,7 +2304,7 @@ s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage
         buf->owner = m;
         buf->mapped = (memory_usage != k_gpu_memory_gpu) ? mtl_buf.contents : 0;
         track_live_buffer(m, buf);
-        mark_single_buffer_resident_if_active(m, mtl_buf);
+        mark_single_buffer_resident_if_active(m, mtl_buf, usage);
         m->stats.memory_allocations++;
         return buf;
     }
@@ -6261,6 +6287,7 @@ void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, u
         const uint32_t tz = m->bound_compute_pipeline->tg_z > 0u ? m->bound_compute_pipeline->tg_z : 1u;
         [enc dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        m->compute_needs_barrier = true;
     }
 }
 
@@ -6271,7 +6298,10 @@ void op_cmd_memory_barrier(s_gpu_backend *gpu)
         return;
     @autoreleasepool {
         if (m->encoder_kind == k_encoder_compute && m->compute_enc != nil) {
-            [m->compute_enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+            if (m->compute_needs_barrier) {
+                [m->compute_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                m->compute_needs_barrier = false;
+            }
         } else if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
             [m->render_enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                       afterStages:MTLRenderStageFragment
