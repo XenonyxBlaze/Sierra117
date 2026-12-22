@@ -84,19 +84,19 @@ Each phase has concrete deliverables and an objective exit gate before advancing
 
 ---
 
-## Phase 4B — Live Windowed Campaign Playability Gate *(In Progress — Cycle 22)*
+## Phase 4B — Live Windowed Campaign Playability Gate *(Complete — Cycle 24)*
 **Goal:** Make live windowed `Halo3.app` (`HALO3_HEADLESS=0`) Campaign play smoothly with accurate lighting, working cutscenes, and seamless map-to-map transitions on this MacBook Pro before resuming Phase 5.
 
 - **Deliverables:**
   - [x] Fix `halo3.ini` `3584x2240` trap and live windowed (`HALO3_HEADLESS=0`) frame pacing (`HALO3_VSYNC=0` → `24.7–27.4 FPS` `010_jungle`, `29.8–30.0 FPS` `mainmenu`) (Cycle 22).
   - [x] Eliminate remaining `005_intro` sync upload stalls (`0` sync uploads, `25.4–26.3 FPS` live windowed `005_intro`, `metal_backend.mm`, Cycle 23).
-  - [ ] Fix `foliage_templates` / `decorator_shaded` alpha-discard defect (`005_intro` / `010_jungle` opaque fern/vine quads) and close Phase 4B (Cycle 24).
+  - [x] Fix `decorator_default` / `decorator_no_wind` / `foliage` alpha-discard defect (`rewrite_msl_alpha_test` for AMD Metal `discard_fragment()` bug) and cutscene after-image / ghosting (`MTLLoadActionClear` for `k_gpu_discard_color` in `op_cmd_begin_rendering`), closing Phase 4B (Cycle 24).
   - [x] Verify live windowed `005_intro` (*Arrival*) → `010_jungle` (*Sierra 117*) level-to-level handoff (`tests/run_live_campaign_handoff_c22.sh` PASS, Cycle 22).
 - **Exit Gate:** Real live windowed `Halo3.app` Campaign playthrough from Main Menu through *Arrival* into *Sierra 117* runs smoothly at playable FPS with working cutscenes, accurate lighting, and zero hangs.
 
 ---
 
-## Phase 5 — Multiplayer, Guide UI, Voice & Polish *(Paused until Phase 4B passes)*
+## Phase 5 — Multiplayer, Guide UI, Voice & Polish *(Resuming — Cycle 25)*
 **Goal:** Enable Custom Games, System Link / Online multiplayer, Guide UI, and full controller/voice parity on macOS.
 
 - **Deliverables:**
