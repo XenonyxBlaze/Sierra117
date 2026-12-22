@@ -1021,6 +1021,50 @@ ANCHORS: list[tuple[str, str, str]] = [
         "        return 1u;\n",
     ),
     (
+        "xe_memexport_concurrent_metal",
+        "    if (!xe_vertex_fetch_fill(draw, dirty_mask, cs, &range, live->rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views,\n"
+        "                              &vf_ptr, &vf_gen, g_vk ? &export_slots : 0))\n"
+        "        return;\n"
+        "    if (!g_xe_abi6 && !xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))\n"
+        "        return;\n"
+        "    end_pass();\n"
+        "    if (!g_vk)\n"
+        "        gpu_cmd_memory_barrier(g_gpu);\n"
+        "    if (!xe_bind(pipeline, draw.packet, &sys, &cs, 0, vf_ptr, g_vk ? 0 : stream_views, textures, *live, vf_gen, 0,\n"
+        "                 linear_gamma_mask, nullptr, g_vk ? sys.memexport : 0))\n"
+        "        return;\n"
+        "    if (g_vk) {\n"
+        "        const uint32_t read_slots = export_slots & live->rows[k_xe_block_vertex_fetch].bits[0];\n"
+        "        [[clang::uninitialized]] s_xe_memexport_sync sync;\n"
+        "        sync.count = 0;\n"
+        "        xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, sys, *vf_ptr, read_slots, sync);\n"
+        "        gpu_fp_dispatch_memexport(g_vk, (count + 63u) / 64u, sync.ranges, sync.count);\n"
+        "    } else {\n"
+        "        gpu_cmd_dispatch(g_gpu, (count + 63u) / 64u, 1, 1);\n"
+        "        gpu_cmd_memory_barrier(g_gpu);\n"
+        "    }\n",
+        "    if (!xe_vertex_fetch_fill(draw, dirty_mask, cs, &range, live->rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views,\n"
+        "                              &vf_ptr, &vf_gen, &export_slots))\n"
+        "        return;\n"
+        "    if (!g_xe_abi6 && !xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))\n"
+        "        return;\n"
+        "    end_pass();\n"
+        "    if (!xe_bind(pipeline, draw.packet, &sys, &cs, 0, vf_ptr, g_vk ? 0 : stream_views, textures, *live, vf_gen, 0,\n"
+        "                 linear_gamma_mask, nullptr, g_vk ? sys.memexport : 0))\n"
+        "        return;\n"
+        "    const uint32_t read_slots = export_slots & live->rows[k_xe_block_vertex_fetch].bits[0];\n"
+        "    [[clang::uninitialized]] s_xe_memexport_sync sync;\n"
+        "    sync.count = 0;\n"
+        "    xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, sys, *vf_ptr, read_slots, sync);\n"
+        "    if (g_vk) {\n"
+        "        gpu_fp_dispatch_memexport(g_vk, (count + 63u) / 64u, sync.ranges, sync.count);\n"
+        "    } else {\n"
+        "        if (sync.count > 0u)\n"
+        "            gpu_cmd_memory_barrier(g_gpu);\n"
+        "        gpu_cmd_dispatch(g_gpu, (count + 63u) / 64u, 1, 1);\n"
+        "    }\n",
+    ),
+    (
         "xe_pipeline_monolithic_metal_tess",
         "    if (kind == k_xe_pipeline_tessellated) {\n"
         "        const uint32_t tess_vs = shader_pack_xenos_helper(g_pack, 0), tess_tcs = shader_pack_xenos_helper(g_pack, 1);\n"
