@@ -2678,6 +2678,33 @@ void replace_all_substr(std::string &s, const std::string &from, const std::stri
 // Work around an AMD Metal compiler bug where deeply nested spirv-cross alpha_test
 // conditions (`if (!(((((<A> < <R>) && ((sys.alpha_test.x & 1u) != 0u)) || ... ) || (sys.alpha_test.x == 7u)))`)
 // fail to execute `discard_fragment()` on some shaders (e.g. decorator_default / decorator_no_wind).
+// Work around Halo 3's low-tap camera motion blur in `displacement_motion_blur` producing
+// stepped double/triple after-images during fast cutscene camera pans and camera shake at
+// ~25-30 FPS, while preserving `do_distortion` (tf0_2d) heat-haze / explosion / camo refraction.
+// Opt out with HALO3_KEEP_MOTION_BLUR=1.
+void rewrite_msl_motion_blur_afterimage(std::string &src)
+{
+    if (const char *keep = getenv("HALO3_KEEP_MOTION_BLUR")) {
+        if (keep[0] == '1')
+            return;
+    }
+    if (src.find("-0.50000762939453125") == std::string::npos ||
+        src.find("tf3_2d.sample") == std::string::npos)
+        return;
+    const size_t eq_pos = src.find(".w != 0.0;");
+    if (eq_pos == std::string::npos)
+        return;
+    const size_t line_start = src.rfind('\n', eq_pos);
+    const size_t start = (line_start == std::string::npos) ? 0u : (line_start + 1u);
+    const size_t bool_pos = src.find("bool ", start);
+    if (bool_pos == std::string::npos || bool_pos >= eq_pos)
+        return;
+    const size_t assign_pos = src.find(" = ", bool_pos);
+    if (assign_pos == std::string::npos || assign_pos >= eq_pos)
+        return;
+    src.replace(assign_pos + 3u, (eq_pos + 10u) - (assign_pos + 3u), "false;");
+}
+
 void rewrite_msl_alpha_test(std::string &src)
 {
     static const char k_marker[] = ".alpha_test.x & 1u) != 0u))";
@@ -3297,6 +3324,7 @@ s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t 
     @autoreleasepool {
         std::string patched = rewrite_msl_bda_structs(std::string((const char *)source, size));
         rewrite_msl_alpha_test(patched);
+        rewrite_msl_motion_blur_afterimage(patched);
         NSString *src = [[NSString alloc] initWithBytes:patched.data()
                                                  length:patched.size()
                                                encoding:NSUTF8StringEncoding];
