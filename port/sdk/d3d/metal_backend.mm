@@ -5647,7 +5647,8 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
                 ca.clearColor = MTLClearColorMake((double)clear->color[0], (double)clear->color[1],
                                                   (double)clear->color[2], (double)clear->color[3]);
             } else if (discard) {
-                ca.loadAction = MTLLoadActionDontCare;
+                ca.loadAction = MTLLoadActionClear;
+                ca.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             } else {
                 ca.loadAction = MTLLoadActionLoad;
             }
@@ -5913,6 +5914,7 @@ void op_cmd_clear_attachments(s_gpu_backend *gpu, const struct s_gpu_clear *clea
             }
         }
 
+        reset_render_enc_cache(m);
         occlusion_resume(m);
         m->render_bindings_dirty = true;
         flush_render_bindings(m);
@@ -6107,8 +6109,16 @@ void op_cmd_set_viewport(s_gpu_backend *gpu, float x, float y, float width, floa
         vh = 1.0;
     m->viewport = MTLViewport{ (double)x, (double)y, vw, vh, (double)min_depth, (double)max_depth };
     m->has_viewport = true;
-    if (m->encoder_kind == k_encoder_render && m->render_enc != nil)
-        [m->render_enc setViewport:m->viewport];
+    if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
+        if (!m->enc_cache.has_viewport || m->enc_cache.viewport.originX != m->viewport.originX ||
+            m->enc_cache.viewport.originY != m->viewport.originY || m->enc_cache.viewport.width != m->viewport.width ||
+            m->enc_cache.viewport.height != m->viewport.height || m->enc_cache.viewport.znear != m->viewport.znear ||
+            m->enc_cache.viewport.zfar != m->viewport.zfar) {
+            [m->render_enc setViewport:m->viewport];
+            m->enc_cache.viewport = m->viewport;
+            m->enc_cache.has_viewport = true;
+        }
+    }
 }
 
 void op_cmd_set_scissor(s_gpu_backend *gpu, int32_t x, int32_t y, uint32_t width, uint32_t height)
@@ -6140,8 +6150,15 @@ void op_cmd_set_scissor(s_gpu_backend *gpu, int32_t x, int32_t y, uint32_t width
     }
     m->scissor = MTLScissorRect{ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh };
     m->has_scissor = true;
-    if (m->encoder_kind == k_encoder_render && m->render_enc != nil)
-        [m->render_enc setScissorRect:m->scissor];
+    if (m->encoder_kind == k_encoder_render && m->render_enc != nil) {
+        if (!m->enc_cache.has_scissor || m->enc_cache.scissor.x != m->scissor.x ||
+            m->enc_cache.scissor.y != m->scissor.y || m->enc_cache.scissor.width != m->scissor.width ||
+            m->enc_cache.scissor.height != m->scissor.height) {
+            [m->render_enc setScissorRect:m->scissor];
+            m->enc_cache.scissor = m->scissor;
+            m->enc_cache.has_scissor = true;
+        }
+    }
 }
 
 void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, const struct s_gpu_graphics_state *state)
@@ -6191,7 +6208,10 @@ void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, co
 
     if (m->encoder_kind == k_encoder_render && m->render_enc != nil && pipeline->render_pso != nil) {
         @autoreleasepool {
-            [m->render_enc setRenderPipelineState:pipeline->render_pso];
+            if (m->enc_cache.pso != pipeline->render_pso) {
+                [m->render_enc setRenderPipelineState:pipeline->render_pso];
+                m->enc_cache.pso = pipeline->render_pso;
+            }
             const s_gpu_graphics_state &eff = state != 0 ? *state : pipeline->state;
             id<MTLDepthStencilState> ds =
                 state != 0 ? get_depth_stencil_state(m, eff) : pipeline->depth_stencil_state;
@@ -6266,7 +6286,7 @@ void op_cmd_bind_vertex_buffer(s_gpu_backend *gpu, uint32_t binding, const s_gpu
     id<MTLBuffer> mtl_buf = buffer != 0 ? buffer->buffer : nil;
     m->bound_vertex_buffers[binding] = s_metal_vertex_binding{ mtl_buf, offset, stride };
     if (m->encoder_kind == k_encoder_render && m->render_enc != nil)
-        [m->render_enc setVertexBuffer:mtl_buf offset:offset atIndex:binding];
+        enc_set_vs_buffer(m, m->render_enc, mtl_buf, offset, binding);
     else
         m->render_bindings_dirty = true;
 }
