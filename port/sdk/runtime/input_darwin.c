@@ -404,6 +404,7 @@ static void unload_libusb(void)
 static int ensure_libusb(void)
 {
     static const char *const k_paths[] = {
+        "@executable_path/../Frameworks/libusb-1.0.dylib",
         "/opt/local/lib/libusb-1.0.dylib",
         "/usr/local/lib/libusb-1.0.dylib",
         "libusb-1.0.dylib"

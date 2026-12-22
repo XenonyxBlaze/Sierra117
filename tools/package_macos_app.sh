@@ -243,6 +243,17 @@ while [[ $idx -lt ${#QUEUE[@]} ]]; do
     done < <(list_non_system_deps "$dest")
 done
 
+# Also bundle libusb-1.0.dylib (loaded via dlopen for USB Xbox GIP controllers)
+for usb_cand in /opt/local/lib/libusb-1.0.dylib /usr/local/lib/libusb-1.0.dylib /opt/homebrew/lib/libusb-1.0.dylib; do
+    if [[ -f "$usb_cand" ]]; then
+        cp -L "$usb_cand" "$FRAMEWORKS_DIR/libusb-1.0.dylib"
+        chmod 755 "$FRAMEWORKS_DIR/libusb-1.0.dylib"
+        codesign --remove-signature "$FRAMEWORKS_DIR/libusb-1.0.dylib" 2>/dev/null || true
+        BUNDLED_BASENAMES+=("libusb-1.0.dylib")
+        break
+    fi
+done
+
 echo "  Bundled dylibs (${#BUNDLED_BASENAMES[@]}):"
 for base in "${BUNDLED_BASENAMES[@]}"; do
     echo "    - Contents/Frameworks/$base"

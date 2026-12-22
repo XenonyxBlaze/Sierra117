@@ -439,7 +439,7 @@ __attribute__((constructor(101))) static void port_early_initialize(void)
         const int has_ini = ini_path[0] != 0 && port_file_exists_reg(ini_path);
         if (!has_ini || !port_ini_has_display_override(ini_path)) {
             (void)setenv("HALO3_RESOLUTION", "native", 0);
-            (void)setenv("HALO3_RES_SCALE", "2", 0);
+            (void)setenv("HALO3_RES_SCALE", "1", 0);
         }
     }
 
