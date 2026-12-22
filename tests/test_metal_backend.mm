@@ -13,6 +13,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern "C" void port_darwin_set_window_title_perf(const char *suffix)
+{
+    (void)suffix;
+}
+
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
         if (!(cond)) {                                                         \
@@ -169,13 +174,17 @@ static int test_binary_archive_persistence(void)
         }
 
         // Verify periodic frame-end persistence writes the archive before destroy (SIGTERM resilience)
+        // when HALO3_ARCHIVE_FRAME_FLUSH=1 is enabled.
+        setenv("HALO3_ARCHIVE_FRAME_FLUSH", "1", 1);
         for (uint32_t f = 0u; f < 30u; f++) {
             if (gpu_frame_begin(gpu1) != k_gpu_ok || gpu_frame_end(gpu1, 0u) != k_gpu_ok) {
+                unsetenv("HALO3_ARCHIVE_FRAME_FLUSH");
                 gpu_backend_destroy(gpu1);
                 cleanup();
                 CHECK(false, "archive test frame cycle failed");
             }
         }
+        unsetenv("HALO3_ARCHIVE_FRAME_FLUSH");
         CHECK(gpu_wait_idle(gpu1) == k_gpu_ok, "gpu1 wait_idle succeeded");
 
         struct stat st1 = {};
