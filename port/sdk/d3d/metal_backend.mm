@@ -5138,7 +5138,8 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
                 ca.clearColor = MTLClearColorMake((double)clear->color[0], (double)clear->color[1],
                                                   (double)clear->color[2], (double)clear->color[3]);
             } else if (discard) {
-                ca.loadAction = MTLLoadActionDontCare;
+                ca.loadAction = MTLLoadActionClear;
+                ca.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             } else {
                 ca.loadAction = MTLLoadActionLoad;
             }
