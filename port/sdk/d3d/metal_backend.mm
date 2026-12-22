@@ -3092,7 +3092,8 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
                     __atomic_store_n(&m->binary_archive_dirty, true, __ATOMIC_RELEASE);
                     m->binary_archive_quiet_frames = 0u;
                     m->binary_archive_pending_adds++;
-                    if (m->binary_archive_pending_adds >= k_binary_archive_bulk_flush_adds)
+                    if (m->binary_archive_pending_adds >= k_binary_archive_bulk_flush_adds &&
+                        getenv("HALO3_ARCHIVE_FRAME_FLUSH") != 0)
                         persist_binary_archive_locked(m);
                 }
             }
@@ -3159,7 +3160,8 @@ id<MTLComputePipelineState> create_compute_pso_locked(s_metal_state *m, MTLCompu
                     __atomic_store_n(&m->binary_archive_dirty, true, __ATOMIC_RELEASE);
                     m->binary_archive_quiet_frames = 0u;
                     m->binary_archive_pending_adds++;
-                    if (m->binary_archive_pending_adds >= k_binary_archive_bulk_flush_adds)
+                    if (m->binary_archive_pending_adds >= k_binary_archive_bulk_flush_adds &&
+                        getenv("HALO3_ARCHIVE_FRAME_FLUSH") != 0)
                         persist_binary_archive_locked(m);
                 }
             }
@@ -4892,7 +4894,8 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
                      cb.error.localizedDescription.UTF8String);
             return k_gpu_error;
         }
-        if (__atomic_load_n(&m->binary_archive_dirty, __ATOMIC_RELAXED) && !m->binary_archive_path.empty()) {
+        if (__atomic_load_n(&m->binary_archive_dirty, __ATOMIC_RELAXED) && !m->binary_archive_path.empty() &&
+            getenv("HALO3_ARCHIVE_FRAME_FLUSH") != 0) {
             s_metal_mutex_guard lock(&m->compiler_mutex, m->has_compiler_mutex);
             if (m->binary_archive_dirty) {
                 m->binary_archive_quiet_frames++;
