@@ -1,6 +1,7 @@
 // port/sdk/d3d: native Metal 3 backend implementing gpu_backend.h for macOS.
 
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -14,6 +15,13 @@
 #include <time.h>
 
 extern "C" void port_darwin_set_window_title_perf(const char *title) __attribute__((weak));
+
+static volatile int g_metal_screenshot_requested = 0;
+
+extern "C" void metal_request_screenshot(void)
+{
+    __atomic_store_n(&g_metal_screenshot_requested, 1, __ATOMIC_RELEASE);
+}
 
 #if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
 #pragma clang diagnostic push
@@ -7469,6 +7477,94 @@ bool ensure_metalfx_scaler(s_metal_state *m, uint32_t in_w, uint32_t in_h, uint3
     return false;
 }
 
+void maybe_capture_swapchain_screenshot(s_metal_state *m, id<MTLTexture> tex, uint32_t sw, uint32_t sh)
+{
+    if (__atomic_load_n(&g_metal_screenshot_requested, __ATOMIC_ACQUIRE) == 0 ||
+        __atomic_exchange_n(&g_metal_screenshot_requested, 0, __ATOMIC_ACQ_REL) == 0) {
+        return;
+    }
+    if (m == 0 || m->active_cb == nil || tex == nil || sw == 0u || sh == 0u)
+        return;
+    end_active_encoder(m);
+    const uint32_t row_bytes = ((sw * 4u) + 255u) & ~255u;
+    const size_t total_bytes = (size_t)row_bytes * (size_t)sh;
+    id<MTLBuffer> staging = [m->device newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
+    if (staging == nil)
+        return;
+    id<MTLBlitCommandEncoder> cap_blit = [m->active_cb blitCommandEncoder];
+    if (cap_blit == nil)
+        return;
+    [cap_blit copyFromTexture:tex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(sw, sh, 1)
+                     toBuffer:staging
+            destinationOffset:0
+       destinationBytesPerRow:row_bytes
+     destinationBytesPerImage:total_bytes];
+    [cap_blit endEncoding];
+    [m->active_cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.error != nil)
+            return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                char dir_buf[1024] = {};
+                const char *custom_dir = getenv("HALO3_SCREENSHOT_DIR");
+                if (custom_dir != 0 && custom_dir[0] != '\0') {
+                    snprintf(dir_buf, sizeof(dir_buf), "%s", custom_dir);
+                } else if (const char *home = getenv("HOME")) {
+                    snprintf(dir_buf, sizeof(dir_buf),
+                             "%s/Library/Application Support/halo3/screenshots", home);
+                }
+                if (dir_buf[0] == '\0')
+                    return;
+                NSString *dirPath = [NSString stringWithUTF8String:dir_buf];
+                [[NSFileManager defaultManager] createDirectoryAtPath:dirPath
+                                          withIntermediateDirectories:YES
+                                                           attributes:nil
+                                                                error:nil];
+                struct timespec ts_now;
+                clock_gettime(CLOCK_REALTIME, &ts_now);
+                struct tm tm_now;
+                localtime_r(&ts_now.tv_sec, &tm_now);
+                char fname[128];
+                snprintf(fname, sizeof(fname), "halo3_%04d%02d%02d_%02d%02d%02d_%03d.png",
+                         tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                         tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+                         (int)(ts_now.tv_nsec / 1000000L));
+                NSString *outPath = [dirPath stringByAppendingPathComponent:
+                                                 [NSString stringWithUTF8String:fname]];
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGDataProviderRef dp =
+                    CGDataProviderCreateWithData(NULL, staging.contents, total_bytes, NULL);
+                CGImageRef cgImg = CGImageCreate(
+                    sw, sh, 8, 32, row_bytes, cs,
+                    (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little),
+                    dp, NULL, false, kCGRenderingIntentDefault);
+                if (cgImg != NULL) {
+                    NSURL *url = [NSURL fileURLWithPath:outPath];
+                    CGImageDestinationRef dest =
+                        CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                        CFSTR("public.png"), 1, NULL);
+                    if (dest != NULL) {
+                        CGImageDestinationAddImage(dest, cgImg, NULL);
+                        if (CGImageDestinationFinalize(dest)) {
+                            fprintf(stderr, "metal: saved screenshot -> %s\n", outPath.UTF8String);
+                        }
+                        CFRelease(dest);
+                    }
+                    CGImageRelease(cgImg);
+                }
+                if (dp != NULL)
+                    CGDataProviderRelease(dp);
+                if (cs != NULL)
+                    CGColorSpaceRelease(cs);
+            }
+        });
+    }];
+}
+
 void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
 {
     s_metal_state *m = mtl(gpu);
@@ -7504,6 +7600,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
                  destinationSlice:0
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
             return;
         }
 
@@ -7542,6 +7639,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
                 if (direct_dst) {
                     m->metalfx_scaler.outputTexture = dst->texture;
                     [m->metalfx_scaler encodeToCommandBuffer:m->active_cb];
+                    maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
                     return;
                 }
                 if (m->metalfx_out_tex == nil || m->metalfx_out_tex.width != dst_w ||
@@ -7588,6 +7686,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
         [enc setFragmentSamplerState:m->blit_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
     }
 }
 

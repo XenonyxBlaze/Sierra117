@@ -791,6 +791,8 @@ LINK_LIBS=(
     -framework Metal
     -framework Foundation
     -framework QuartzCore
+    -framework ImageIO
+    -framework CoreGraphics
 )
 
 # 1. Trial link (Apple ld)

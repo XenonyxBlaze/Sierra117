@@ -334,6 +334,10 @@ static void darwin_on_sdl_event(const void *raw_event, void *userdata)
             break;
         darwin_guide_follow(win);
         const int down = (ev->type == SDL_EVENT_KEY_DOWN);
+        if (down && !ev->key.repeat && ev->key.scancode == SDL_SCANCODE_F12) {
+            extern void metal_request_screenshot(void);
+            metal_request_screenshot();
+        }
         const unsigned int sc = (unsigned int)ev->key.scancode;
         key_bit_set(g_dw.keys_down, sc, down);
         if (!down)

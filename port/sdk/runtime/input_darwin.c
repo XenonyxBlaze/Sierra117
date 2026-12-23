@@ -296,6 +296,132 @@ static uint16_t read_le16(const unsigned char *p)
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+#define PORT_INPUT_BTN_SHARE 0x0800u
+
+static int sc_tolower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static int sc_ieq(const char *a, size_t alen, const char *b)
+{
+    size_t blen = strlen(b);
+    if (alen != blen)
+        return 0;
+    for (size_t i = 0; i < alen; i++) {
+        if (sc_tolower((unsigned char)a[i]) != sc_tolower((unsigned char)b[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static unsigned short parse_screenshot_mask(const char *val)
+{
+    if (val == 0 || val[0] == '\0')
+        return 0u;
+    unsigned short mask = 0u;
+    const char *p = val;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '+')
+            p++;
+        if (*p == '\0')
+            break;
+        const char *start = p;
+        while (*p != '\0' && *p != '+' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+            p++;
+        size_t len = (size_t)(p - start);
+        if (sc_ieq(start, len, "none") || sc_ieq(start, len, "off"))
+            return 0u;
+        else if (sc_ieq(start, len, "share") || sc_ieq(start, len, "misc1")) mask |= PORT_INPUT_BTN_SHARE;
+        else if (sc_ieq(start, len, "guide") || sc_ieq(start, len, "xbox")) mask |= PORT_XINPUT_GUIDE;
+        else if (sc_ieq(start, len, "back") || sc_ieq(start, len, "view")) mask |= PORT_XINPUT_BACK;
+        else if (sc_ieq(start, len, "start") || sc_ieq(start, len, "menu")) mask |= PORT_XINPUT_START;
+        else if (sc_ieq(start, len, "a")) mask |= PORT_XINPUT_A;
+        else if (sc_ieq(start, len, "b")) mask |= PORT_XINPUT_B;
+        else if (sc_ieq(start, len, "x")) mask |= PORT_XINPUT_X;
+        else if (sc_ieq(start, len, "y")) mask |= PORT_XINPUT_Y;
+        else if (sc_ieq(start, len, "lb") || sc_ieq(start, len, "left_shoulder")) mask |= PORT_XINPUT_LEFT_SHOULDER;
+        else if (sc_ieq(start, len, "rb") || sc_ieq(start, len, "right_shoulder")) mask |= PORT_XINPUT_RIGHT_SHOULDER;
+        else if (sc_ieq(start, len, "ls") || sc_ieq(start, len, "left_thumb") || sc_ieq(start, len, "l3")) mask |= PORT_XINPUT_LEFT_THUMB;
+        else if (sc_ieq(start, len, "rs") || sc_ieq(start, len, "right_thumb") || sc_ieq(start, len, "r3")) mask |= PORT_XINPUT_RIGHT_THUMB;
+        else if (sc_ieq(start, len, "dpad_up") || sc_ieq(start, len, "up")) mask |= PORT_XINPUT_DPAD_UP;
+        else if (sc_ieq(start, len, "dpad_down") || sc_ieq(start, len, "down")) mask |= PORT_XINPUT_DPAD_DOWN;
+        else if (sc_ieq(start, len, "dpad_left") || sc_ieq(start, len, "left")) mask |= PORT_XINPUT_DPAD_LEFT;
+        else if (sc_ieq(start, len, "dpad_right") || sc_ieq(start, len, "right")) mask |= PORT_XINPUT_DPAD_RIGHT;
+    }
+    return mask;
+}
+
+static void check_controller_screenshot(unsigned long user, port_input_gamepad *out, int poll)
+{
+    static int s_init = 0;
+    static int s_custom = 0;
+    static unsigned short s_custom_mask = 0u;
+    static unsigned short s_prev_btns[PORT_INPUT_USER_COUNT] = {0};
+
+    if (!s_init) {
+        s_init = 1;
+        const char *env = getenv("HALO3_SCREENSHOT_BUTTON");
+        const char *home = getenv("HOME");
+        if (env != 0 && env[0] != '\0') {
+            s_custom = 1;
+            s_custom_mask = parse_screenshot_mask(env);
+        } else if (home != 0 && home[0] != '\0') {
+            char ini_path[1024];
+            snprintf(ini_path, sizeof(ini_path), "%s/Library/Application Support/halo3/halo3.ini", home);
+            FILE *fp = fopen(ini_path, "r");
+            if (fp != 0) {
+                char line[512];
+                while (fgets(line, sizeof(line), fp) != 0) {
+                    char *eq = strchr(line, '=');
+                    if (eq == 0)
+                        continue;
+                    char *ks = line;
+                    while (*ks == ' ' || *ks == '\t') ks++;
+                    char *ke = eq;
+                    while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+                    if (sc_ieq(ks, (size_t)(ke - ks), "screenshot_button")) {
+                        char *vs = eq + 1;
+                        while (*vs == ' ' || *vs == '\t') vs++;
+                        char *ve = vs + strlen(vs);
+                        while (ve > vs && (ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t'))
+                            *--ve = '\0';
+                        s_custom = 1;
+                        s_custom_mask = parse_screenshot_mask(vs);
+                        break;
+                    }
+                }
+                fclose(fp);
+            }
+        }
+    }
+
+    const unsigned short cur = out->buttons;
+    if (poll) {
+        const unsigned short prev = s_prev_btns[user];
+        int fire = 0;
+        if (s_custom) {
+            if (s_custom_mask != 0u && (cur & s_custom_mask) == s_custom_mask &&
+                (prev & s_custom_mask) != s_custom_mask) {
+                fire = 1;
+            }
+        } else {
+            const unsigned short def_combo = PORT_XINPUT_BACK | PORT_XINPUT_DPAD_DOWN;
+            if (((cur & PORT_INPUT_BTN_SHARE) != 0u && (prev & PORT_INPUT_BTN_SHARE) == 0u) ||
+                ((cur & def_combo) == def_combo && (prev & def_combo) != def_combo)) {
+                fire = 1;
+            }
+        }
+        s_prev_btns[user] = cur;
+        if (fire) {
+            extern void metal_request_screenshot(void) __attribute__((weak));
+            if (metal_request_screenshot != 0)
+                metal_request_screenshot();
+        }
+    }
+    out->buttons &= (unsigned short)(~PORT_INPUT_BTN_SHARE);
+}
+
 int port_input_gip_decode_packet(const unsigned char *buf, int len, port_input_gamepad *state,
     uint16_t *out_lt10, uint16_t *out_rt10)
 {
@@ -323,6 +449,8 @@ int port_input_gip_decode_packet(const unsigned char *buf, int len, port_input_g
         if (b1 & 0x20u) btns |= PORT_XINPUT_RIGHT_SHOULDER;
         if (b1 & 0x40u) btns |= PORT_XINPUT_LEFT_THUMB;
         if (b1 & 0x80u) btns |= PORT_XINPUT_RIGHT_THUMB;
+        if (len >= 23 && (buf[22] & 0x01u))
+            btns |= PORT_INPUT_BTN_SHARE;
 
         const uint16_t lt10 = (uint16_t)(read_le16(buf + 6) & 0x03ffu);
         const uint16_t rt10 = (uint16_t)(read_le16(buf + 8) & 0x03ffu);
@@ -1081,6 +1209,7 @@ static unsigned short read_buttons(SDL_Gamepad *pad)
     if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST)) b |= PORT_XINPUT_B;
     if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_WEST)) b |= PORT_XINPUT_X;
     if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH)) b |= PORT_XINPUT_Y;
+    if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_MISC1)) b |= PORT_INPUT_BTN_SHARE;
     return b;
 }
 
@@ -1125,6 +1254,7 @@ int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int p
             slot->pressed = 0;
             slot->pulled_lt = slot->pulled_rt = 0;
         }
+        check_controller_screenshot(user, out, poll);
         pthread_mutex_unlock(&g_pads_lock);
         return 1;
     }
@@ -1193,6 +1323,7 @@ int port_input_hardware_state(unsigned long user, port_input_gamepad *out, int p
         g_pads[user].pressed = 0;
         g_pads[user].pulled_lt = g_pads[user].pulled_rt = 0;
     }
+    check_controller_screenshot(user, out, poll);
     pthread_mutex_unlock(&g_pads_lock);
     return 1;
 }
