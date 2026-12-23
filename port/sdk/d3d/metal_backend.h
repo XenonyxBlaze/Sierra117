@@ -58,6 +58,9 @@ uint32_t metal_pixel_format_from_gpu(const s_gpu_backend *gpu, uint32_t format);
 
 /* Dynamic state helpers for Metal 3 render command encoders. */
 void metal_cmd_set_blend_constants(s_gpu_backend *gpu, const float constants[4]);
+
+/* Requests a PNG screenshot of the next presented swapchain frame (thread-safe). */
+void metal_request_screenshot(void);
 void metal_cmd_set_stencil_reference(s_gpu_backend *gpu, uint32_t front_ref, uint32_t back_ref);
 void metal_cmd_set_depth_bias(s_gpu_backend *gpu, float constant_factor, float slope_factor, float clamp);
 
