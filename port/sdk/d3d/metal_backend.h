@@ -61,6 +61,18 @@ void metal_cmd_set_blend_constants(s_gpu_backend *gpu, const float constants[4])
 
 /* Requests a PNG screenshot of the next presented swapchain frame (thread-safe). */
 void metal_request_screenshot(void);
+
+/* Requests a burst PNG capture of the next frame_count frames (or flushes the rolling replay ring if active). */
+void metal_request_burst_capture(uint32_t frame_count);
+
+/* Requests a programmatic Xcode Metal GPU trace (.gputrace) of the next full frame. */
+void metal_request_gpu_trace(void);
+
+/* In-game Debug & Capture UI overlay controls (F9 / controller Back+Y). */
+int metal_debug_ui_is_open(void);
+void metal_debug_ui_toggle(void);
+void metal_debug_ui_nav(int action); /* 0=up, 1=down, 2=activate, 3=close */
+void metal_debug_set_gip_info(const char *summary);
 void metal_cmd_set_stencil_reference(s_gpu_backend *gpu, uint32_t front_ref, uint32_t back_ref);
 void metal_cmd_set_depth_bias(s_gpu_backend *gpu, float constant_factor, float slope_factor, float clamp);
 

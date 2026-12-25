@@ -334,9 +334,38 @@ static void darwin_on_sdl_event(const void *raw_event, void *userdata)
             break;
         darwin_guide_follow(win);
         const int down = (ev->type == SDL_EVENT_KEY_DOWN);
-        if (down && !ev->key.repeat && ev->key.scancode == SDL_SCANCODE_F12) {
-            extern void metal_request_screenshot(void);
-            metal_request_screenshot();
+        if (down && !ev->key.repeat) {
+            extern void metal_request_screenshot(void) __attribute__((weak));
+            extern void metal_request_burst_capture(unsigned int frame_count) __attribute__((weak));
+            extern void metal_request_gpu_trace(void) __attribute__((weak));
+            extern int metal_debug_ui_is_open(void) __attribute__((weak));
+            extern void metal_debug_ui_toggle(void) __attribute__((weak));
+            extern void metal_debug_ui_nav(int action) __attribute__((weak));
+            if (ev->key.scancode == SDL_SCANCODE_F9 && metal_debug_ui_toggle != 0) {
+                metal_debug_ui_toggle();
+                break;
+            }
+            if (ev->key.scancode == SDL_SCANCODE_F10 && metal_request_burst_capture != 0) {
+                metal_request_burst_capture(30u);
+                break;
+            }
+            if (ev->key.scancode == SDL_SCANCODE_F11 && metal_request_gpu_trace != 0) {
+                metal_request_gpu_trace();
+                break;
+            }
+            if (ev->key.scancode == SDL_SCANCODE_F12 && metal_request_screenshot != 0) {
+                metal_request_screenshot();
+                break;
+            }
+            if (metal_debug_ui_is_open != 0 && metal_debug_ui_is_open() != 0 && metal_debug_ui_nav != 0) {
+                if (ev->key.scancode == SDL_SCANCODE_UP) { metal_debug_ui_nav(0); break; }
+                if (ev->key.scancode == SDL_SCANCODE_DOWN) { metal_debug_ui_nav(1); break; }
+                if (ev->key.scancode == SDL_SCANCODE_RETURN || ev->key.scancode == SDL_SCANCODE_SPACE) {
+                    metal_debug_ui_nav(2);
+                    break;
+                }
+                if (ev->key.scancode == SDL_SCANCODE_ESCAPE) { metal_debug_ui_nav(3); break; }
+            }
         }
         const unsigned int sc = (unsigned int)ev->key.scancode;
         key_bit_set(g_dw.keys_down, sc, down);

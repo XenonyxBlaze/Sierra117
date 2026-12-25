@@ -412,6 +412,21 @@ static void check_controller_screenshot(unsigned long user, port_input_gamepad *
                 fire = 1;
             }
         }
+
+        extern int metal_debug_ui_is_open(void) __attribute__((weak));
+        extern void metal_debug_ui_toggle(void) __attribute__((weak));
+        extern void metal_debug_ui_nav(int action) __attribute__((weak));
+        const unsigned short ui_combo = PORT_XINPUT_BACK | PORT_XINPUT_Y;
+        if ((cur & ui_combo) == ui_combo && (prev & ui_combo) != ui_combo && metal_debug_ui_toggle != 0) {
+            metal_debug_ui_toggle();
+        } else if (metal_debug_ui_is_open != 0 && metal_debug_ui_is_open() != 0 && metal_debug_ui_nav != 0) {
+            if ((cur & PORT_XINPUT_DPAD_UP) && !(prev & PORT_XINPUT_DPAD_UP)) metal_debug_ui_nav(0);
+            if ((cur & PORT_XINPUT_DPAD_DOWN) && !(prev & PORT_XINPUT_DPAD_DOWN)) metal_debug_ui_nav(1);
+            if ((cur & PORT_XINPUT_A) && !(prev & PORT_XINPUT_A)) metal_debug_ui_nav(2);
+            if ((cur & PORT_XINPUT_B) && !(prev & PORT_XINPUT_B)) metal_debug_ui_nav(3);
+            out->buttons &= (unsigned short)(~(PORT_XINPUT_DPAD_UP | PORT_XINPUT_DPAD_DOWN | PORT_XINPUT_A | PORT_XINPUT_B));
+        }
+
         s_prev_btns[user] = cur;
         if (fire) {
             extern void metal_request_screenshot(void) __attribute__((weak));
@@ -449,7 +464,7 @@ int port_input_gip_decode_packet(const unsigned char *buf, int len, port_input_g
         if (b1 & 0x20u) btns |= PORT_XINPUT_RIGHT_SHOULDER;
         if (b1 & 0x40u) btns |= PORT_XINPUT_LEFT_THUMB;
         if (b1 & 0x80u) btns |= PORT_XINPUT_RIGHT_THUMB;
-        if (len >= 23 && (buf[22] & 0x01u))
+        if ((len >= 19 && (buf[18] & 0x01u)) || (len >= 23 && (buf[22] & 0x01u)))
             btns |= PORT_INPUT_BTN_SHARE;
 
         const uint16_t lt10 = (uint16_t)(read_le16(buf + 6) & 0x03ffu);
@@ -862,6 +877,18 @@ static void *gip_reader_thread(void *arg)
 
         if ((kind == 1 || kind == 2) && js != 0)
             gip_push_vjoy_state(js, &next_state, lt10, rt10);
+
+        {
+            extern void metal_debug_set_gip_info(const char *summary) __attribute__((weak));
+            if (metal_debug_set_gip_info != 0) {
+                char pkt_info[128];
+                const unsigned int b18 = (transferred >= 19) ? buf[18] : 0u;
+                const unsigned int b22 = (transferred >= 23) ? buf[22] : 0u;
+                snprintf(pkt_info, sizeof(pkt_info), "GIP cmd=0x%02x len=%d b4=%02x b18=%02x b22=%02x",
+                         (unsigned int)buf[0], transferred, (unsigned int)(transferred > 4 ? buf[4] : 0u), b18, b22);
+                metal_debug_set_gip_info(pkt_info);
+            }
+        }
     }
 
     return 0;

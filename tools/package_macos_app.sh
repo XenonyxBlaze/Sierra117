@@ -163,6 +163,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <false/>
+    <key>MetalCaptureEnabled</key>
+    <true/>
 </dict>
 </plist>
 EOF

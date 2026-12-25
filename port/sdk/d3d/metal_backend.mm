@@ -11,16 +11,179 @@
 
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <sys/resource.h>
 #include <time.h>
 
 extern "C" void port_darwin_set_window_title_perf(const char *title) __attribute__((weak));
 
 static volatile int g_metal_screenshot_requested = 0;
+static volatile uint32_t g_metal_burst_remaining = 0u;
+static char g_metal_burst_dir[1024] = {};
+static uint32_t g_metal_burst_idx = 0u;
+static volatile int g_metal_replay_ring_enabled = 0;
+static volatile int g_metal_replay_flush_requested = 0;
+static volatile int g_metal_gpu_trace_requested = 0;
+static volatile int g_metal_vfx_diag = -1;
+static volatile uint32_t g_metal_vfx_err_count = 0u;
+static volatile int g_metal_gip_mon_enabled = 0;
+static volatile int g_metal_debug_ui_open = 0;
+static volatile int g_metal_debug_ui_sel = 0;
+static pthread_mutex_t g_metal_hud_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char g_metal_toast_text[160] = {};
+static uint64_t g_metal_toast_until_ns = 0ull;
+static char g_metal_gip_summary[128] = "waiting for GIP packet...";
+
+static uint64_t metal_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void metal_set_toast(const char *fmt, ...)
+{
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_metal_hud_mtx);
+    snprintf(g_metal_toast_text, sizeof(g_metal_toast_text), "%s", buf);
+    g_metal_toast_until_ns = metal_now_ns() + 3000000000ull;
+    pthread_mutex_unlock(&g_metal_hud_mtx);
+}
+
+static int metal_vfx_diag_enabled(void)
+{
+    int v = __atomic_load_n(&g_metal_vfx_diag, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *env = getenv("HALO3_VFX_DIAG");
+        v = (env != 0 && env[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_metal_vfx_diag, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+static void metal_vfx_diag_log(const char *fmt, ...)
+{
+    if (!metal_vfx_diag_enabled())
+        return;
+    static pthread_mutex_t s_vfx_mtx = PTHREAD_MUTEX_INITIALIZER;
+    static FILE *s_vfx_fp = 0;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[vfx-diag] %s\n", msg);
+    pthread_mutex_lock(&s_vfx_mtx);
+    if (s_vfx_fp == 0) {
+        if (const char *home = getenv("HOME")) {
+            char p[1024];
+            snprintf(p, sizeof(p), "%s/Library/Application Support/halo3/vfx_diag.log", home);
+            s_vfx_fp = fopen(p, "a");
+        }
+    }
+    if (s_vfx_fp != 0) {
+        fprintf(s_vfx_fp, "%s\n", msg);
+        fflush(s_vfx_fp);
+    }
+    pthread_mutex_unlock(&s_vfx_mtx);
+}
 
 extern "C" void metal_request_screenshot(void)
 {
     __atomic_store_n(&g_metal_screenshot_requested, 1, __ATOMIC_RELEASE);
+}
+
+extern "C" void metal_request_burst_capture(uint32_t frame_count)
+{
+    if (__atomic_load_n(&g_metal_replay_ring_enabled, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&g_metal_replay_flush_requested, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (frame_count == 0u)
+        frame_count = 30u;
+    __atomic_store_n(&g_metal_burst_remaining, frame_count, __ATOMIC_RELEASE);
+}
+
+extern "C" void metal_request_gpu_trace(void)
+{
+    __atomic_store_n(&g_metal_gpu_trace_requested, 1, __ATOMIC_RELEASE);
+}
+
+extern "C" int metal_debug_ui_is_open(void)
+{
+    return __atomic_load_n(&g_metal_debug_ui_open, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void metal_debug_ui_toggle(void)
+{
+    int cur = __atomic_load_n(&g_metal_debug_ui_open, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_metal_debug_ui_open, cur ? 0 : 1, __ATOMIC_RELEASE);
+}
+
+extern "C" void metal_debug_ui_nav(int action)
+{
+    const int k_items = 6;
+    if (action == 3) {
+        __atomic_store_n(&g_metal_debug_ui_open, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    int sel = __atomic_load_n(&g_metal_debug_ui_sel, __ATOMIC_RELAXED);
+    if (action == 0) {
+        sel = (sel + k_items - 1) % k_items;
+        __atomic_store_n(&g_metal_debug_ui_sel, sel, __ATOMIC_RELAXED);
+        return;
+    }
+    if (action == 1) {
+        sel = (sel + 1) % k_items;
+        __atomic_store_n(&g_metal_debug_ui_sel, sel, __ATOMIC_RELAXED);
+        return;
+    }
+    if (action == 2) {
+        switch (sel) {
+        case 0:
+            metal_request_screenshot();
+            break;
+        case 1:
+            metal_request_burst_capture(30u);
+            break;
+        case 2: {
+            int nxt = __atomic_load_n(&g_metal_replay_ring_enabled, __ATOMIC_ACQUIRE) ? 0 : 1;
+            __atomic_store_n(&g_metal_replay_ring_enabled, nxt, __ATOMIC_RELEASE);
+            metal_set_toast("Replay Ring 30f: %s", nxt ? "ON (F10 saves)" : "OFF");
+            break;
+        }
+        case 3:
+            metal_request_gpu_trace();
+            break;
+        case 4: {
+            int nxt = metal_vfx_diag_enabled() ? 0 : 1;
+            __atomic_store_n(&g_metal_vfx_diag, nxt, __ATOMIC_RELEASE);
+            metal_set_toast("VFX Diag Log: %s", nxt ? "ON" : "OFF");
+            break;
+        }
+        case 5: {
+            int nxt = __atomic_load_n(&g_metal_gip_mon_enabled, __ATOMIC_ACQUIRE) ? 0 : 1;
+            __atomic_store_n(&g_metal_gip_mon_enabled, nxt, __ATOMIC_RELEASE);
+            metal_set_toast("GIP Share Monitor: %s", nxt ? "ON" : "OFF");
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+extern "C" void metal_debug_set_gip_info(const char *summary)
+{
+    if (summary == 0)
+        return;
+    pthread_mutex_lock(&g_metal_hud_mtx);
+    snprintf(g_metal_gip_summary, sizeof(g_metal_gip_summary), "%s", summary);
+    pthread_mutex_unlock(&g_metal_hud_mtx);
 }
 
 #if defined(HALO3_HAS_HELPERS_MSL) && HALO3_HAS_HELPERS_MSL
@@ -922,6 +1085,18 @@ struct s_metal_state {
     double perf_begin_wait_ms;
     double perf_acquire_ms;
     double perf_end_wait_ms;
+    double perf_last_fps;
+    bool gpu_trace_active;
+    id<MTLTexture> debug_hud_tex;
+    id<MTLRenderPipelineState> debug_hud_pso;
+    std::vector<uint32_t> debug_hud_pixels;
+    struct {
+        id<MTLBuffer> staging;
+        uint32_t w, h, row_bytes;
+        size_t total_bytes;
+        bool valid;
+    } replay_ring[30];
+    uint32_t replay_head;
 };
 
 inline void reset_render_enc_cache(s_metal_state *m)
@@ -3526,6 +3701,11 @@ s_metal_shader *compile_msl_shader(s_metal_state *m, const void *source, size_t 
         NSError *err = nil;
         id<MTLLibrary> lib = compile_library_locked(m, src, opts, &err);
         if (lib == nil) {
+            __atomic_add_fetch(&g_metal_vfx_err_count, 1u, __ATOMIC_RELAXED);
+            metal_vfx_diag_log("MSL compile failed: domain=%s code=%ld %s",
+                               err != nil && err.domain != nil ? err.domain.UTF8String : "none",
+                               err != nil ? (long)err.code : 0L,
+                               err != nil ? err.localizedDescription.UTF8String : "unknown");
             log_text(m, "metal: MSL compilation failed: domain=%s code=%ld %s",
                      err != nil && err.domain != nil ? err.domain.UTF8String : "none",
                      err != nil ? (long)err.code : 0L,
@@ -5168,6 +5348,47 @@ gpu_result op_frame_begin(s_gpu_backend *gpu)
 
         f.command_buffer = cb;
         f.serial = ++m->frame_serial;
+        if (__atomic_exchange_n(&g_metal_gpu_trace_requested, 0, __ATOMIC_ACQ_REL) != 0) {
+            if (@available(macOS 10.15, *)) {
+                MTLCaptureManager *mgr = [MTLCaptureManager sharedCaptureManager];
+                if (mgr != nil && !mgr.isCapturing &&
+                    [mgr supportsDestination:MTLCaptureDestinationGPUTraceDocument]) {
+                    if (const char *home = getenv("HOME")) {
+                        char cap_dir[1024];
+                        snprintf(cap_dir, sizeof(cap_dir), "%s/Library/Application Support/halo3/captures", home);
+                        NSString *dirStr = [NSString stringWithUTF8String:cap_dir];
+                        [[NSFileManager defaultManager] createDirectoryAtPath:dirStr
+                                                  withIntermediateDirectories:YES
+                                                                   attributes:nil
+                                                                        error:nil];
+                        struct timespec ts_now;
+                        clock_gettime(CLOCK_REALTIME, &ts_now);
+                        struct tm tm_now;
+                        localtime_r(&ts_now.tv_sec, &tm_now);
+                        char trace_name[128];
+                        snprintf(trace_name, sizeof(trace_name), "halo3_trace_%04d%02d%02d_%02d%02d%02d.gputrace",
+                                 tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                                 tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+                        NSString *tracePath =
+                            [dirStr stringByAppendingPathComponent:[NSString stringWithUTF8String:trace_name]];
+                        MTLCaptureDescriptor *cd = [[MTLCaptureDescriptor alloc] init];
+                        cd.captureObject = m->device;
+                        cd.destination = MTLCaptureDestinationGPUTraceDocument;
+                        cd.outputURL = [NSURL fileURLWithPath:tracePath];
+                        NSError *capErr = nil;
+                        if ([mgr startCaptureWithDescriptor:cd error:&capErr]) {
+                            m->gpu_trace_active = true;
+                            fprintf(stderr, "metal: started .gputrace -> %s\n", tracePath.UTF8String);
+                        } else {
+                            metal_set_toast("gputrace failed: %s",
+                                            capErr != nil ? capErr.localizedDescription.UTF8String : "unsupported");
+                        }
+                    }
+                } else {
+                    metal_set_toast("gputrace unavailable (enable MetalCaptureEnabled)");
+                }
+            }
+        }
         m->active_cb = cb;
         m->recording = 1u;
         if (m->drawable_presented)
@@ -5273,6 +5494,13 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
         if (wait != 0u) {
             [cb waitUntilCompleted];
             mark_serial_completed(m, cb_serial);
+        }
+        if (m->gpu_trace_active) {
+            m->gpu_trace_active = false;
+            if (@available(macOS 10.15, *)) {
+                [[MTLCaptureManager sharedCaptureManager] stopCapture];
+                metal_set_toast("Saved .gputrace -> captures/");
+            }
         }
         clock_gettime(CLOCK_MONOTONIC, &ew_t1);
         m->perf_end_wait_ms =
@@ -5404,6 +5632,7 @@ gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
                         const double p99_ms = s_perf.win_ms[(n * 99u) / 100u];
                         const double worst_ms = s_perf.win_ms.back();
                         const double fps = (double)n / win_sec;
+                        m->perf_last_fps = fps;
                         const double cur_cpu = get_cpu_sec();
                         const double cpu_pct = ((cur_cpu - s_perf.prev_cpu_sec) / win_sec) * 100.0;
                         const uint32_t rss_mb = get_rss_mb();
@@ -7477,17 +7706,200 @@ bool ensure_metalfx_scaler(s_metal_state *m, uint32_t in_w, uint32_t in_h, uint3
     return false;
 }
 
+static void write_bgra_buffer_png(const void *ptr, uint32_t w, uint32_t h, uint32_t row_bytes,
+                                  size_t total_bytes, NSString *outPath, bool show_toast)
+{
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, ptr, total_bytes, NULL);
+    CGImageRef cgImg = CGImageCreate(
+        w, h, 8, 32, row_bytes, cs,
+        (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little),
+        dp, NULL, false, kCGRenderingIntentDefault);
+    if (cgImg != NULL) {
+        NSURL *url = [NSURL fileURLWithPath:outPath];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
+        if (dest != NULL) {
+            CGImageDestinationAddImage(dest, cgImg, NULL);
+            if (CGImageDestinationFinalize(dest)) {
+                fprintf(stderr, "metal: saved screenshot -> %s\n", outPath.UTF8String);
+                if (show_toast)
+                    metal_set_toast("Saved PNG: %s", outPath.lastPathComponent.UTF8String);
+            }
+            CFRelease(dest);
+        }
+        CGImageRelease(cgImg);
+    }
+    if (dp != NULL)
+        CGDataProviderRelease(dp);
+    if (cs != NULL)
+        CGColorSpaceRelease(cs);
+}
+
+static NSString *resolve_screenshot_dir(const char *subdir)
+{
+    char dir_buf[1024] = {};
+    const char *custom_dir = getenv("HALO3_SCREENSHOT_DIR");
+    if (custom_dir != 0 && custom_dir[0] != '\0') {
+        snprintf(dir_buf, sizeof(dir_buf), "%s", custom_dir);
+    } else if (const char *home = getenv("HOME")) {
+        snprintf(dir_buf, sizeof(dir_buf), "%s/Library/Application Support/halo3/screenshots", home);
+    }
+    if (dir_buf[0] == '\0')
+        return nil;
+    NSString *dirPath = [NSString stringWithUTF8String:dir_buf];
+    if (subdir != 0 && subdir[0] != '\0')
+        dirPath = [dirPath stringByAppendingPathComponent:[NSString stringWithUTF8String:subdir]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dirPath
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    return dirPath;
+}
+
 void maybe_capture_swapchain_screenshot(s_metal_state *m, id<MTLTexture> tex, uint32_t sw, uint32_t sh)
 {
-    if (__atomic_load_n(&g_metal_screenshot_requested, __ATOMIC_ACQUIRE) == 0 ||
-        __atomic_exchange_n(&g_metal_screenshot_requested, 0, __ATOMIC_ACQ_REL) == 0) {
-        return;
-    }
     if (m == 0 || m->active_cb == nil || tex == nil || sw == 0u || sh == 0u)
         return;
-    end_active_encoder(m);
+
+    const bool single_req = (__atomic_load_n(&g_metal_screenshot_requested, __ATOMIC_ACQUIRE) != 0 &&
+                             __atomic_exchange_n(&g_metal_screenshot_requested, 0, __ATOMIC_ACQ_REL) != 0);
+    uint32_t burst_rem = __atomic_load_n(&g_metal_burst_remaining, __ATOMIC_ACQUIRE);
+    const bool ring_on = (__atomic_load_n(&g_metal_replay_ring_enabled, __ATOMIC_ACQUIRE) != 0);
+    const bool ring_flush = (__atomic_load_n(&g_metal_replay_flush_requested, __ATOMIC_ACQUIRE) != 0 &&
+                             __atomic_exchange_n(&g_metal_replay_flush_requested, 0, __ATOMIC_ACQ_REL) != 0);
+
+    if (ring_flush && ring_on) {
+        NSString *dirPath = resolve_screenshot_dir(0);
+        if (dirPath != nil) {
+            struct timespec ts_now;
+            clock_gettime(CLOCK_REALTIME, &ts_now);
+            struct tm tm_now;
+            localtime_r(&ts_now.tv_sec, &tm_now);
+            char bname[96];
+            snprintf(bname, sizeof(bname), "replay_%04d%02d%02d_%02d%02d%02d",
+                     tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                     tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+            NSString *replayDir = [dirPath stringByAppendingPathComponent:[NSString stringWithUTF8String:bname]];
+            [[NSFileManager defaultManager] createDirectoryAtPath:replayDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            uint32_t saved = 0u;
+            for (uint32_t k = 0u; k < 30u; k++) {
+                uint32_t idx = (m->replay_head + k) % 30u;
+                if (!m->replay_ring[idx].valid || m->replay_ring[idx].staging == nil)
+                    continue;
+                id<MTLBuffer> buf = m->replay_ring[idx].staging;
+                const uint32_t rw = m->replay_ring[idx].w;
+                const uint32_t rh = m->replay_ring[idx].h;
+                const uint32_t rb = m->replay_ring[idx].row_bytes;
+                const size_t tb = m->replay_ring[idx].total_bytes;
+                NSString *outPath = [replayDir stringByAppendingPathComponent:
+                                                   [NSString stringWithFormat:@"frame_%03u.png", saved++]];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    @autoreleasepool {
+                        write_bgra_buffer_png(buf.contents, rw, rh, rb, tb, outPath, false);
+                    }
+                });
+            }
+            metal_set_toast("Saved %u replay frames -> %s/", saved, bname);
+        }
+    }
+
+    if (!ring_on && m->replay_ring[0].staging != nil) {
+        for (uint32_t k = 0u; k < 30u; k++) {
+            m->replay_ring[k].staging = nil;
+            m->replay_ring[k].valid = false;
+        }
+    }
+
     const uint32_t row_bytes = ((sw * 4u) + 255u) & ~255u;
     const size_t total_bytes = (size_t)row_bytes * (size_t)sh;
+
+    if (ring_on) {
+        uint32_t slot = m->replay_head % 30u;
+        m->replay_head = (slot + 1u) % 30u;
+        if (m->replay_ring[slot].staging == nil || m->replay_ring[slot].total_bytes != total_bytes) {
+            m->replay_ring[slot].staging =
+                [m->device newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
+        }
+        if (m->replay_ring[slot].staging != nil) {
+            end_active_encoder(m);
+            id<MTLBlitCommandEncoder> rblit = [m->active_cb blitCommandEncoder];
+            if (rblit != nil) {
+                [rblit copyFromTexture:tex
+                              sourceSlice:0
+                              sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(sw, sh, 1)
+                                 toBuffer:m->replay_ring[slot].staging
+                        destinationOffset:0
+                   destinationBytesPerRow:row_bytes
+                 destinationBytesPerImage:total_bytes];
+                [rblit endEncoding];
+                m->replay_ring[slot].w = sw;
+                m->replay_ring[slot].h = sh;
+                m->replay_ring[slot].row_bytes = row_bytes;
+                m->replay_ring[slot].total_bytes = total_bytes;
+                m->replay_ring[slot].valid = true;
+            }
+        }
+    }
+
+    if (!single_req && burst_rem == 0u)
+        return;
+
+    NSString *outPath = nil;
+    bool is_burst = false;
+    if (burst_rem > 0u) {
+        is_burst = true;
+        if (g_metal_burst_dir[0] == '\0') {
+            NSString *root = resolve_screenshot_dir(0);
+            if (root != nil) {
+                struct timespec ts_now;
+                clock_gettime(CLOCK_REALTIME, &ts_now);
+                struct tm tm_now;
+                localtime_r(&ts_now.tv_sec, &tm_now);
+                snprintf(g_metal_burst_dir, sizeof(g_metal_burst_dir), "%s/burst_%04d%02d%02d_%02d%02d%02d",
+                         root.UTF8String, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                         tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+                [[NSFileManager defaultManager]
+                    createDirectoryAtPath:[NSString stringWithUTF8String:g_metal_burst_dir]
+              withIntermediateDirectories:YES
+                               attributes:nil
+                                    error:nil];
+                g_metal_burst_idx = 0u;
+            }
+        }
+        if (g_metal_burst_dir[0] != '\0') {
+            outPath = [NSString stringWithFormat:@"%s/frame_%03u.png", g_metal_burst_dir, g_metal_burst_idx++];
+        }
+        uint32_t next_rem = burst_rem - 1u;
+        __atomic_store_n(&g_metal_burst_remaining, next_rem, __ATOMIC_RELEASE);
+        if (next_rem == 0u) {
+            metal_set_toast("Saved %u-frame burst PNGs", g_metal_burst_idx);
+            g_metal_burst_dir[0] = '\0';
+        }
+    } else if (single_req) {
+        NSString *dirPath = resolve_screenshot_dir(0);
+        if (dirPath != nil) {
+            struct timespec ts_now;
+            clock_gettime(CLOCK_REALTIME, &ts_now);
+            struct tm tm_now;
+            localtime_r(&ts_now.tv_sec, &tm_now);
+            char fname[128];
+            snprintf(fname, sizeof(fname), "halo3_%04d%02d%02d_%02d%02d%02d_%03d.png",
+                     tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                     tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+                     (int)(ts_now.tv_nsec / 1000000L));
+            outPath = [dirPath stringByAppendingPathComponent:[NSString stringWithUTF8String:fname]];
+        }
+    }
+
+    if (outPath == nil)
+        return;
+
+    end_active_encoder(m);
     id<MTLBuffer> staging = [m->device newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
     if (staging == nil)
         return;
@@ -7504,65 +7916,212 @@ void maybe_capture_swapchain_screenshot(s_metal_state *m, id<MTLTexture> tex, ui
        destinationBytesPerRow:row_bytes
      destinationBytesPerImage:total_bytes];
     [cap_blit endEncoding];
+    NSString *finalPath = outPath;
+    bool toast_on_save = !is_burst;
     [m->active_cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         if (completed.error != nil)
             return;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @autoreleasepool {
-                char dir_buf[1024] = {};
-                const char *custom_dir = getenv("HALO3_SCREENSHOT_DIR");
-                if (custom_dir != 0 && custom_dir[0] != '\0') {
-                    snprintf(dir_buf, sizeof(dir_buf), "%s", custom_dir);
-                } else if (const char *home = getenv("HOME")) {
-                    snprintf(dir_buf, sizeof(dir_buf),
-                             "%s/Library/Application Support/halo3/screenshots", home);
-                }
-                if (dir_buf[0] == '\0')
-                    return;
-                NSString *dirPath = [NSString stringWithUTF8String:dir_buf];
-                [[NSFileManager defaultManager] createDirectoryAtPath:dirPath
-                                          withIntermediateDirectories:YES
-                                                           attributes:nil
-                                                                error:nil];
-                struct timespec ts_now;
-                clock_gettime(CLOCK_REALTIME, &ts_now);
-                struct tm tm_now;
-                localtime_r(&ts_now.tv_sec, &tm_now);
-                char fname[128];
-                snprintf(fname, sizeof(fname), "halo3_%04d%02d%02d_%02d%02d%02d_%03d.png",
-                         tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-                         tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
-                         (int)(ts_now.tv_nsec / 1000000L));
-                NSString *outPath = [dirPath stringByAppendingPathComponent:
-                                                 [NSString stringWithUTF8String:fname]];
-                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                CGDataProviderRef dp =
-                    CGDataProviderCreateWithData(NULL, staging.contents, total_bytes, NULL);
-                CGImageRef cgImg = CGImageCreate(
-                    sw, sh, 8, 32, row_bytes, cs,
-                    (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little),
-                    dp, NULL, false, kCGRenderingIntentDefault);
-                if (cgImg != NULL) {
-                    NSURL *url = [NSURL fileURLWithPath:outPath];
-                    CGImageDestinationRef dest =
-                        CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
-                                                        CFSTR("public.png"), 1, NULL);
-                    if (dest != NULL) {
-                        CGImageDestinationAddImage(dest, cgImg, NULL);
-                        if (CGImageDestinationFinalize(dest)) {
-                            fprintf(stderr, "metal: saved screenshot -> %s\n", outPath.UTF8String);
-                        }
-                        CFRelease(dest);
-                    }
-                    CGImageRelease(cgImg);
-                }
-                if (dp != NULL)
-                    CGDataProviderRelease(dp);
-                if (cs != NULL)
-                    CGColorSpaceRelease(cs);
+                write_bgra_buffer_png(staging.contents, sw, sh, row_bytes, total_bytes, finalPath, toast_on_save);
             }
         });
     }];
+}
+
+static void hud_draw_rect(uint32_t *px, int w, int h, int rx, int ry, int rw, int rh, uint32_t col)
+{
+    for (int y = ry; y < ry + rh; y++) {
+        if (y < 0 || y >= h) continue;
+        for (int x = rx; x < rx + rw; x++) {
+            if (x < 0 || x >= w) continue;
+            px[y * w + x] = col;
+        }
+    }
+}
+
+static void hud_draw_char(uint32_t *px, int w, int h, int x0, int y0, char ch, uint32_t col)
+{
+    // Compact 5x7 bitmap glyphs for ASCII 32..95 (lowercase mapped to uppercase).
+    static const uint8_t k_font[64][5] = {
+        {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5f,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7f,0x14,0x7f,0x14},
+        {0x24,0x2a,0x7f,0x2a,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
+        {0x00,0x1c,0x22,0x41,0x00},{0x00,0x41,0x22,0x1c,0x00},{0x14,0x08,0x3e,0x08,0x14},{0x08,0x08,0x3e,0x08,0x08},
+        {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
+        {0x3e,0x51,0x49,0x45,0x3e},{0x00,0x42,0x7f,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4b,0x31},
+        {0x18,0x14,0x12,0x7f,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3c,0x4a,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+        {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1e},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
+        {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
+        {0x32,0x49,0x79,0x41,0x3e},{0x7e,0x11,0x11,0x11,0x7e},{0x7f,0x49,0x49,0x49,0x36},{0x3e,0x41,0x41,0x41,0x22},
+        {0x7f,0x41,0x41,0x22,0x1c},{0x7f,0x49,0x49,0x49,0x41},{0x7f,0x09,0x09,0x09,0x01},{0x3e,0x41,0x49,0x49,0x7a},
+        {0x7f,0x08,0x08,0x08,0x7f},{0x00,0x41,0x7f,0x41,0x00},{0x20,0x40,0x41,0x3f,0x01},{0x7f,0x08,0x14,0x22,0x41},
+        {0x7f,0x40,0x40,0x40,0x40},{0x7f,0x02,0x0c,0x02,0x7f},{0x7f,0x04,0x08,0x10,0x7f},{0x3e,0x41,0x41,0x41,0x3e},
+        {0x7f,0x09,0x09,0x09,0x06},{0x3e,0x41,0x51,0x21,0x5e},{0x7f,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
+        {0x01,0x01,0x7f,0x01,0x01},{0x3f,0x40,0x40,0x40,0x3f},{0x1f,0x20,0x40,0x20,0x1f},{0x3f,0x40,0x38,0x40,0x3f},
+        {0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7f,0x41,0x41,0x00},
+        {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7f,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+    };
+    if (ch >= 'a' && ch <= 'z') ch -= 32;
+    if (ch < 32 || ch > 95) ch = ' ';
+    const uint8_t *g = k_font[ch - 32];
+    for (int cx = 0; cx < 5; cx++) {
+        uint8_t bits = g[cx];
+        for (int cy = 0; cy < 7; cy++) {
+            if (bits & (1u << cy)) {
+                int px_x = x0 + cx;
+                int px_y = y0 + cy;
+                if (px_x >= 0 && px_x < w && px_y >= 0 && px_y < h)
+                    px[px_y * w + px_x] = col;
+            }
+        }
+    }
+}
+
+static void hud_draw_str(uint32_t *px, int w, int h, int x, int y, const char *s, uint32_t col)
+{
+    for (int i = 0; s[i] != '\0'; i++)
+        hud_draw_char(px, w, h, x + i * 6, y, s[i], col);
+}
+
+static bool ensure_debug_hud_pipeline(s_metal_state *m, MTLPixelFormat fmt)
+{
+    if (m->debug_hud_pso != nil)
+        return true;
+    static const char k_hud_msl[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+        "vertex VOut hud_vs(uint vid [[vertex_id]]) {\n"
+        "    float2 p[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
+        "    VOut o; o.uv = p[vid];\n"
+        "    o.pos = float4(p[vid].x * 2.0 - 1.0, 1.0 - p[vid].y * 2.0, 0.0, 1.0);\n"
+        "    return o;\n"
+        "}\n"
+        "fragment float4 hud_fs(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+        "    constexpr sampler s(filter::nearest);\n"
+        "    return t.sample(s, in.uv);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [m->device newLibraryWithSource:[NSString stringWithUTF8String:k_hud_msl] options:nil error:&err];
+    if (lib == nil)
+        return false;
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = [lib newFunctionWithName:@"hud_vs"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"hud_fs"];
+    rpd.colorAttachments[0].pixelFormat = fmt;
+    rpd.colorAttachments[0].blendingEnabled = YES;
+    rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    m->debug_hud_pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
+    return m->debug_hud_pso != nil;
+}
+
+static void render_debug_hud_overlay(s_metal_state *m, id<MTLTexture> dst_tex, uint32_t sw, uint32_t sh)
+{
+    const bool ui_open = (__atomic_load_n(&g_metal_debug_ui_open, __ATOMIC_ACQUIRE) != 0);
+    const uint64_t now = metal_now_ns();
+    char toast[160] = {};
+    char gip[128] = {};
+    bool has_toast = false;
+    pthread_mutex_lock(&g_metal_hud_mtx);
+    if (now < g_metal_toast_until_ns && g_metal_toast_text[0] != '\0') {
+        snprintf(toast, sizeof(toast), "%s", g_metal_toast_text);
+        has_toast = true;
+    }
+    snprintf(gip, sizeof(gip), "%s", g_metal_gip_summary);
+    pthread_mutex_unlock(&g_metal_hud_mtx);
+
+    if (!ui_open && !has_toast)
+        return;
+    if (!ensure_debug_hud_pipeline(m, dst_tex.pixelFormat))
+        return;
+
+    const int hw = 390;
+    const int hh = ui_open ? 170 : 28;
+    if (m->debug_hud_tex == nil || (int)m->debug_hud_tex.width != hw || (int)m->debug_hud_tex.height != hh) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                    width:(NSUInteger)hw
+                                                                                   height:(NSUInteger)hh
+                                                                                mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        m->debug_hud_tex = [m->device newTextureWithDescriptor:td];
+    }
+    if (m->debug_hud_tex == nil)
+        return;
+
+    m->debug_hud_pixels.assign((size_t)(hw * hh), 0xD8141820u); // RGBA translucent dark bg
+    uint32_t *px = m->debug_hud_pixels.data();
+    const uint32_t c_white = 0xFFF2F5F8u;
+    const uint32_t c_cyan  = 0xFFFFD040u; // ABGR -> cyan/gold
+    const uint32_t c_green = 0xFF60E870u;
+    const uint32_t c_gray  = 0xFF9AA4B0u;
+
+    if (!ui_open) {
+        hud_draw_rect(px, hw, hh, 0, 0, hw, 2, c_cyan);
+        hud_draw_str(px, hw, hh, 8, 10, toast, c_green);
+    } else {
+        hud_draw_rect(px, hw, hh, 0, 0, hw, 2, c_cyan);
+        hud_draw_str(px, hw, hh, 8, 8, "HALO 3 METAL DEBUG UI  (F9 / BACK+Y)", c_cyan);
+        char stats[128];
+        const uint32_t vram_mb = (uint32_t)([m->device currentAllocatedSize] / (1024ull * 1024ull));
+        const uint32_t pso_cnt = __atomic_load_n(&m->pipelines_created, __ATOMIC_RELAXED);
+        const uint32_t vfx_err = __atomic_load_n(&g_metal_vfx_err_count, __ATOMIC_RELAXED);
+        snprintf(stats, sizeof(stats), "FPS %.1f  GPU %.1fMS  VRAM %uMB  PSO %u  ERR %u",
+                 m->perf_last_fps, (double)m->stats.gpu_frame_ms, vram_mb, pso_cnt, vfx_err);
+        hud_draw_str(px, hw, hh, 8, 22, stats, c_gray);
+        hud_draw_rect(px, hw, hh, 8, 34, hw - 16, 1, 0xFF3A4452u);
+
+        const int sel = __atomic_load_n(&g_metal_debug_ui_sel, __ATOMIC_RELAXED);
+        const bool ring_on = (__atomic_load_n(&g_metal_replay_ring_enabled, __ATOMIC_ACQUIRE) != 0);
+        const bool vfx_on = (metal_vfx_diag_enabled() != 0);
+        const bool gip_on = (__atomic_load_n(&g_metal_gip_mon_enabled, __ATOMIC_ACQUIRE) != 0);
+        char rows[6][64];
+        snprintf(rows[0], sizeof(rows[0]), "TAKE SCREENSHOT NOW       [F12 / SHARE]");
+        snprintf(rows[1], sizeof(rows[1]), "%s", ring_on ? "SAVE REPLAY RING 30F      [F10]" : "BURST CAPTURE 30 FRAMES   [F10]");
+        snprintf(rows[2], sizeof(rows[2]), "ROLLING REPLAY RING 30F : %s", ring_on ? "ON" : "OFF");
+        snprintf(rows[3], sizeof(rows[3]), "CAPTURE .GPUTRACE (XCODE) [F11]");
+        snprintf(rows[4], sizeof(rows[4]), "VFX SHADER DIAG LOG     : %s", vfx_on ? "ON" : "OFF");
+        snprintf(rows[5], sizeof(rows[5]), "GIP SHARE MONITOR       : %s", gip_on ? "ON" : "OFF");
+
+        for (int i = 0; i < 6; i++) {
+            int ry = 42 + i * 16;
+            if (i == sel)
+                hud_draw_rect(px, hw, hh, 6, ry - 2, hw - 12, 12, 0xFF364860u);
+            char line[72];
+            snprintf(line, sizeof(line), "%c %s", (i == sel) ? '>' : ' ', rows[i]);
+            hud_draw_str(px, hw, hh, 8, ry, line, (i == sel) ? c_cyan : c_white);
+        }
+        if (gip_on) {
+            hud_draw_str(px, hw, hh, 8, 144, gip, c_green);
+        } else if (has_toast) {
+            hud_draw_str(px, hw, hh, 8, 144, toast, c_green);
+        } else {
+            hud_draw_str(px, hw, hh, 8, 144, "UP/DOWN: SELECT   ENTER/A: RUN   ESC/B: CLOSE", c_gray);
+        }
+    }
+
+    [m->debug_hud_tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)hw, (NSUInteger)hh)
+                       mipmapLevel:0
+                         withBytes:px
+                       bytesPerRow:(NSUInteger)(hw * 4)];
+
+    end_active_encoder(m);
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dst_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [m->active_cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil)
+        return;
+    const double scale = (sw >= 1920u) ? 2.0 : 1.35;
+    [enc setRenderPipelineState:m->debug_hud_pso];
+    [enc setViewport:MTLViewport{ 18.0, 18.0, (double)hw * scale, (double)hh * scale, 0.0, 1.0 }];
+    [enc setFragmentTexture:m->debug_hud_tex atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
 }
 
 void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
@@ -7601,6 +8160,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
             maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
+            render_debug_hud_overlay(m, dst->texture, sw, sh);
             return;
         }
 
@@ -7640,6 +8200,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
                     m->metalfx_scaler.outputTexture = dst->texture;
                     [m->metalfx_scaler encodeToCommandBuffer:m->active_cb];
                     maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
+                    render_debug_hud_overlay(m, dst->texture, sw, sh);
                     return;
                 }
                 if (m->metalfx_out_tex == nil || m->metalfx_out_tex.width != dst_w ||
@@ -7687,6 +8248,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
         maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
+        render_debug_hud_overlay(m, dst->texture, sw, sh);
     }
 }
 
