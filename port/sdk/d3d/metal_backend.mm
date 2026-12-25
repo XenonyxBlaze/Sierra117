@@ -3455,6 +3455,15 @@ id<MTLRenderPipelineState> create_render_pso_locked(s_metal_state *m, MTLRenderP
                  attempt + 1u);
         usleep(50000);
     }
+    if (pso == nil) {
+        if (@available(macOS 11.0, *)) {
+            if (rpd.binaryArchives != nil) {
+                rpd.binaryArchives = nil;
+                err = nil;
+                pso = [m->device newRenderPipelineStateWithDescriptor:rpd error:&err];
+            }
+        }
+    }
     if (pso != nil) {
         if (eligible) {
             if (@available(macOS 11.0, *)) {
@@ -3537,6 +3546,18 @@ id<MTLComputePipelineState> create_compute_pso_locked(s_metal_state *m, MTLCompu
                  "retrying after 50ms",
                  attempt + 1u);
         usleep(50000);
+    }
+    if (cpso == nil) {
+        if (@available(macOS 11.0, *)) {
+            if (cpd.binaryArchives != nil) {
+                cpd.binaryArchives = nil;
+                err = nil;
+                cpso = [m->device newComputePipelineStateWithDescriptor:cpd
+                                                              options:MTLPipelineOptionNone
+                                                           reflection:nil
+                                                                error:&err];
+            }
+        }
     }
     if (cpso != nil) {
         if (m->binary_archive != nil && cpd.computeFunction != nil) {
