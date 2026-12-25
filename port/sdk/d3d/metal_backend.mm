@@ -21,10 +21,10 @@ static volatile int g_metal_screenshot_requested = 0;
 static volatile uint32_t g_metal_burst_remaining = 0u;
 static char g_metal_burst_dir[1024] = {};
 static uint32_t g_metal_burst_idx = 0u;
-static volatile int g_metal_replay_ring_enabled = 0;
+static volatile int g_metal_replay_ring_enabled = 1;
 static volatile int g_metal_replay_flush_requested = 0;
 static volatile int g_metal_gpu_trace_requested = 0;
-static volatile int g_metal_vfx_diag = -1;
+static volatile int g_metal_vfx_diag = 1;
 static volatile uint32_t g_metal_vfx_err_count = 0u;
 static volatile int g_metal_gip_mon_enabled = 0;
 static volatile int g_metal_debug_ui_open = 0;
@@ -95,6 +95,9 @@ static void metal_vfx_diag_log(const char *fmt, ...)
 extern "C" void metal_request_screenshot(void)
 {
     __atomic_store_n(&g_metal_screenshot_requested, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_metal_replay_ring_enabled, __ATOMIC_ACQUIRE) != 0)
+        __atomic_store_n(&g_metal_replay_flush_requested, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_metal_gpu_trace_requested, 1, __ATOMIC_RELEASE);
 }
 
 extern "C" void metal_request_burst_capture(uint32_t frame_count)
@@ -1095,7 +1098,7 @@ struct s_metal_state {
         uint32_t w, h, row_bytes;
         size_t total_bytes;
         bool valid;
-    } replay_ring[30];
+    } replay_ring[120];
     uint32_t replay_head;
 };
 
@@ -4901,6 +4904,9 @@ s_gpu_pipeline *create_graphics_pipeline_internal(s_metal_state *m, const struct
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = create_render_pso_locked(m, rpd, &err);
         if (pso == nil) {
+            __atomic_add_fetch(&g_metal_vfx_err_count, 1u, __ATOMIC_RELAXED);
+            metal_vfx_diag_log("Graphics PSO failed: %s",
+                               err != nil ? err.localizedDescription.UTF8String : "unknown");
             log_render_pipeline_diagnostics(m, err, vs_sh, fs_sh, rpd, state);
             return 0;
         }
@@ -7756,7 +7762,8 @@ static NSString *resolve_screenshot_dir(const char *subdir)
     return dirPath;
 }
 
-void maybe_capture_swapchain_screenshot(s_metal_state *m, id<MTLTexture> tex, uint32_t sw, uint32_t sh)
+void maybe_capture_swapchain_screenshot(s_metal_state *m, id<MTLTexture> tex, uint32_t sw, uint32_t sh,
+                                        id<MTLTexture> ring_tex, uint32_t rw, uint32_t rh)
 {
     if (m == 0 || m->active_cb == nil || tex == nil || sw == 0u || sh == 0u)
         return;
@@ -7785,66 +7792,68 @@ void maybe_capture_swapchain_screenshot(s_metal_state *m, id<MTLTexture> tex, ui
                                                        attributes:nil
                                                             error:nil];
             uint32_t saved = 0u;
-            for (uint32_t k = 0u; k < 30u; k++) {
-                uint32_t idx = (m->replay_head + k) % 30u;
+            for (uint32_t k = 0u; k < 120u; k++) {
+                uint32_t idx = (m->replay_head + k) % 120u;
                 if (!m->replay_ring[idx].valid || m->replay_ring[idx].staging == nil)
                     continue;
                 id<MTLBuffer> buf = m->replay_ring[idx].staging;
-                const uint32_t rw = m->replay_ring[idx].w;
-                const uint32_t rh = m->replay_ring[idx].h;
-                const uint32_t rb = m->replay_ring[idx].row_bytes;
-                const size_t tb = m->replay_ring[idx].total_bytes;
+                const uint32_t r_w = m->replay_ring[idx].w;
+                const uint32_t r_h = m->replay_ring[idx].h;
+                const uint32_t r_b = m->replay_ring[idx].row_bytes;
+                const size_t t_b = m->replay_ring[idx].total_bytes;
                 NSString *outPath = [replayDir stringByAppendingPathComponent:
                                                    [NSString stringWithFormat:@"frame_%03u.png", saved++]];
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                     @autoreleasepool {
-                        write_bgra_buffer_png(buf.contents, rw, rh, rb, tb, outPath, false);
+                        write_bgra_buffer_png(buf.contents, r_w, r_h, r_b, t_b, outPath, false);
                     }
                 });
             }
-            metal_set_toast("Saved %u replay frames -> %s/", saved, bname);
+            metal_set_toast("Saved %u replay frames + trace", saved);
         }
     }
 
     if (!ring_on && m->replay_ring[0].staging != nil) {
-        for (uint32_t k = 0u; k < 30u; k++) {
+        for (uint32_t k = 0u; k < 120u; k++) {
             m->replay_ring[k].staging = nil;
             m->replay_ring[k].valid = false;
         }
     }
 
-    const uint32_t row_bytes = ((sw * 4u) + 255u) & ~255u;
-    const size_t total_bytes = (size_t)row_bytes * (size_t)sh;
-
-    if (ring_on) {
-        uint32_t slot = m->replay_head % 30u;
-        m->replay_head = (slot + 1u) % 30u;
-        if (m->replay_ring[slot].staging == nil || m->replay_ring[slot].total_bytes != total_bytes) {
+    if (ring_on && ring_tex != nil && rw > 0u && rh > 0u) {
+        const uint32_t r_row = ((rw * 4u) + 255u) & ~255u;
+        const size_t r_tot = (size_t)r_row * (size_t)rh;
+        uint32_t slot = m->replay_head % 120u;
+        m->replay_head = (slot + 1u) % 120u;
+        if (m->replay_ring[slot].staging == nil || m->replay_ring[slot].total_bytes != r_tot) {
             m->replay_ring[slot].staging =
-                [m->device newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
+                [m->device newBufferWithLength:r_tot options:MTLResourceStorageModeShared];
         }
         if (m->replay_ring[slot].staging != nil) {
             end_active_encoder(m);
             id<MTLBlitCommandEncoder> rblit = [m->active_cb blitCommandEncoder];
             if (rblit != nil) {
-                [rblit copyFromTexture:tex
+                [rblit copyFromTexture:ring_tex
                               sourceSlice:0
                               sourceLevel:0
                              sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(sw, sh, 1)
+                               sourceSize:MTLSizeMake(rw, rh, 1)
                                  toBuffer:m->replay_ring[slot].staging
                         destinationOffset:0
-                   destinationBytesPerRow:row_bytes
-                 destinationBytesPerImage:total_bytes];
+                   destinationBytesPerRow:r_row
+                 destinationBytesPerImage:r_tot];
                 [rblit endEncoding];
-                m->replay_ring[slot].w = sw;
-                m->replay_ring[slot].h = sh;
-                m->replay_ring[slot].row_bytes = row_bytes;
-                m->replay_ring[slot].total_bytes = total_bytes;
+                m->replay_ring[slot].w = rw;
+                m->replay_ring[slot].h = rh;
+                m->replay_ring[slot].row_bytes = r_row;
+                m->replay_ring[slot].total_bytes = r_tot;
                 m->replay_ring[slot].valid = true;
             }
         }
     }
+
+    const uint32_t row_bytes = ((sw * 4u) + 255u) & ~255u;
+    const size_t total_bytes = (size_t)row_bytes * (size_t)sh;
 
     if (!single_req && burst_rem == 0u)
         return;
@@ -8079,9 +8088,9 @@ static void render_debug_hud_overlay(s_metal_state *m, id<MTLTexture> dst_tex, u
         const bool vfx_on = (metal_vfx_diag_enabled() != 0);
         const bool gip_on = (__atomic_load_n(&g_metal_gip_mon_enabled, __ATOMIC_ACQUIRE) != 0);
         char rows[6][64];
-        snprintf(rows[0], sizeof(rows[0]), "TAKE SCREENSHOT NOW       [F12 / SHARE]");
-        snprintf(rows[1], sizeof(rows[1]), "%s", ring_on ? "SAVE REPLAY RING 30F      [F10]" : "BURST CAPTURE 30 FRAMES   [F10]");
-        snprintf(rows[2], sizeof(rows[2]), "ROLLING REPLAY RING 30F : %s", ring_on ? "ON" : "OFF");
+        snprintf(rows[0], sizeof(rows[0]), "CAPTURE PNG+120F+TRACE    [F12 / SHARE]");
+        snprintf(rows[1], sizeof(rows[1]), "%s", ring_on ? "SAVE REPLAY RING 120F     [F10]" : "BURST CAPTURE 30 FRAMES   [F10]");
+        snprintf(rows[2], sizeof(rows[2]), "ROLLING REPLAY RING 120F: %s", ring_on ? "ON" : "OFF");
         snprintf(rows[3], sizeof(rows[3]), "CAPTURE .GPUTRACE (XCODE) [F11]");
         snprintf(rows[4], sizeof(rows[4]), "VFX SHADER DIAG LOG     : %s", vfx_on ? "ON" : "OFF");
         snprintf(rows[5], sizeof(rows[5]), "GIP SHARE MONITOR       : %s", gip_on ? "ON" : "OFF");
@@ -8159,7 +8168,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
                  destinationSlice:0
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
-            maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
+            maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh, src->texture, tw, th);
             render_debug_hud_overlay(m, dst->texture, sw, sh);
             return;
         }
@@ -8199,7 +8208,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
                 if (direct_dst) {
                     m->metalfx_scaler.outputTexture = dst->texture;
                     [m->metalfx_scaler encodeToCommandBuffer:m->active_cb];
-                    maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
+                    maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh, src->texture, tw, th);
                     render_debug_hud_overlay(m, dst->texture, sw, sh);
                     return;
                 }
@@ -8247,7 +8256,7 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
         [enc setFragmentSamplerState:m->blit_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
-        maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh);
+        maybe_capture_swapchain_screenshot(m, dst->texture, sw, sh, src->texture, tw, th);
         render_debug_hud_overlay(m, dst->texture, sw, sh);
     }
 }
